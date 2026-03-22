@@ -2,6 +2,7 @@ import json
 from dataclasses import dataclass
 
 import pytest
+import torch
 
 from specdec.acceptance import GapAcceptanceCalibrationBuilder
 from specdec.adapters.toy import BigramModelAdapter, BigramModelSession
@@ -14,6 +15,7 @@ from specdec.learned_controller import (
     LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES,
     LearnedRoundControllerArtifact,
 )
+from specdec.metrics import MetricsTracker
 
 
 def test_speculative_greedy_matches_target_only_greedy() -> None:
@@ -1385,6 +1387,103 @@ def test_round_single_step_logit_gap_threshold_is_blocked_on_hf_cached_batched_p
         )
 
 
+def test_refresh_live_target_extra_logits_replaces_last_row_when_references_agree(
+    monkeypatch,
+) -> None:
+    import specdec.decoder as decoder_module
+
+    monkeypatch.setattr(decoder_module, "HFModelAdapter", FakeRefreshHFAdapter)
+    monkeypatch.setattr(decoder_module, "HFModelSession", FakeRefreshHFSession)
+
+    (
+        draft,
+        target,
+        target_session,
+        target_round_logits,
+        deferred_target_token_id,
+        proposed_ids,
+        fresh_batched_extra_logits,
+    ) = _build_refresh_live_target_extra_fixture(
+        live_extra_logits=torch.tensor([0.0, 0.40, 0.30, 0.0], dtype=torch.float32),
+        fresh_batched_extra_logits=torch.tensor([0.0, 0.20, 0.50, 0.0], dtype=torch.float32),
+        fresh_full_extra_logits=torch.tensor([0.0, 0.10, 0.60, 0.0], dtype=torch.float32),
+    )
+    decoder = decoder_module.SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+    metrics = MetricsTracker()
+
+    refreshed = decoder._maybe_refresh_live_target_extra_logits(
+        target_session=target_session,
+        target_round_logits=target_round_logits,
+        deferred_target_token_id=deferred_target_token_id,
+        proposed_ids=proposed_ids,
+        metrics=metrics,
+    )
+
+    assert torch.equal(refreshed[-1], fresh_batched_extra_logits)
+    assert torch.equal(target_session.current_logits, fresh_batched_extra_logits)
+    assert target_session._past_key_values == "fresh-batched-cache"
+    assert metrics.target_model_calls == 3
+
+
+def test_refresh_live_target_extra_logits_skips_when_fresh_references_disagree(
+    monkeypatch,
+) -> None:
+    import specdec.decoder as decoder_module
+
+    monkeypatch.setattr(decoder_module, "HFModelAdapter", FakeRefreshHFAdapter)
+    monkeypatch.setattr(decoder_module, "HFModelSession", FakeRefreshHFSession)
+
+    live_extra_logits = torch.tensor([0.0, 0.40, 0.30, 0.0], dtype=torch.float32)
+    (
+        draft,
+        target,
+        target_session,
+        target_round_logits,
+        deferred_target_token_id,
+        proposed_ids,
+        _fresh_batched_extra_logits,
+    ) = _build_refresh_live_target_extra_fixture(
+        live_extra_logits=live_extra_logits,
+        fresh_batched_extra_logits=torch.tensor([0.0, 0.20, 0.50, 0.0], dtype=torch.float32),
+        fresh_full_extra_logits=torch.tensor([0.70, 0.10, 0.20, 0.0], dtype=torch.float32),
+    )
+    decoder = decoder_module.SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+    metrics = MetricsTracker()
+
+    refreshed = decoder._maybe_refresh_live_target_extra_logits(
+        target_session=target_session,
+        target_round_logits=target_round_logits,
+        deferred_target_token_id=deferred_target_token_id,
+        proposed_ids=proposed_ids,
+        metrics=metrics,
+    )
+
+    assert torch.equal(refreshed[-1], live_extra_logits)
+    assert torch.equal(target_session.current_logits, live_extra_logits)
+    assert target_session._past_key_values == "live-cache"
+    assert metrics.target_model_calls == 3
+
+
 def test_all_accepted_continue_uses_one_batched_draft_catchup_call() -> None:
     draft, target = _build_identical_batched_count_models()
     decode_config = DecodeConfig(
@@ -1957,6 +2056,167 @@ def _build_soft_identical_batched_count_models() -> tuple[
         name="draft-soft-identical-batched-count",
     )
     return draft, target
+
+
+@dataclass
+class FakeRefreshHFSession:
+    adapter: "FakeRefreshHFAdapter"
+    _prefix_token_ids: list[int]
+    _current_logits: torch.Tensor
+    _past_key_values: str
+    _next_cache_position: int
+    _append_plans: dict[
+        tuple[int, ...],
+        tuple[list[torch.Tensor], torch.Tensor, str],
+    ] | None = None
+
+    @property
+    def prefix_token_ids(self):
+        return self._prefix_token_ids
+
+    @property
+    def current_logits(self) -> torch.Tensor:
+        return self._current_logits
+
+    @property
+    def supports_rewind(self) -> bool:
+        return True
+
+    def clone(self) -> "FakeRefreshHFSession":
+        return FakeRefreshHFSession(
+            adapter=self.adapter,
+            _prefix_token_ids=list(self._prefix_token_ids),
+            _current_logits=self._current_logits.clone(),
+            _past_key_values=self._past_key_values,
+            _next_cache_position=self._next_cache_position,
+            _append_plans=self._append_plans,
+        )
+
+    def fork(self) -> "FakeRefreshHFSession":
+        return self.clone()
+
+    def append_token(self, token_id: int) -> torch.Tensor:
+        raise NotImplementedError
+
+    def append_tokens(self, token_ids):
+        normalized = tuple(int(token_id) for token_id in token_ids)
+        if self._append_plans is None or normalized not in self._append_plans:
+            raise AssertionError(f"Unexpected append_tokens call: {normalized}")
+        rows, next_logits, next_past_key_values = self._append_plans[normalized]
+        self._prefix_token_ids.extend(normalized)
+        self._current_logits = next_logits.clone()
+        self._past_key_values = next_past_key_values
+        self._next_cache_position = len(self._prefix_token_ids)
+        return [row.clone() for row in rows]
+
+    def append_tokens_call_count(self, token_ids) -> int:
+        return int(bool(list(token_ids)))
+
+    def rewind(self, *, prefix_length: int, current_logits: torch.Tensor) -> None:
+        self._prefix_token_ids = self._prefix_token_ids[:prefix_length]
+        self._current_logits = current_logits.clone()
+        self._next_cache_position = prefix_length
+
+
+@dataclass
+class FakeRefreshHFAdapter:
+    sessions_by_prefix: dict[tuple[int, ...], FakeRefreshHFSession]
+    name: str = "fake-refresh-hf"
+    tokenizer_signature: str = "fake-refresh-signature"
+    eos_token_id: int | None = None
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    def encode(self, text: str) -> list[int]:
+        return []
+
+    def decode(self, token_ids) -> str:
+        return ""
+
+    def start_session(self, prefix_token_ids):
+        normalized = tuple(int(token_id) for token_id in prefix_token_ids)
+        return self.sessions_by_prefix[normalized].clone()
+
+
+def _build_refresh_live_target_extra_fixture(
+    *,
+    live_extra_logits: torch.Tensor,
+    fresh_batched_extra_logits: torch.Tensor,
+    fresh_full_extra_logits: torch.Tensor,
+) -> tuple[
+    FakeRefreshHFAdapter,
+    FakeRefreshHFAdapter,
+    FakeRefreshHFSession,
+    list[torch.Tensor],
+    int,
+    list[int],
+    torch.Tensor,
+]:
+    prefix_before_round = [10, 11]
+    deferred_target_token_id = 30
+    proposed_ids = [40, 50]
+    current_prefix = [
+        *prefix_before_round,
+        deferred_target_token_id,
+        *proposed_ids,
+    ]
+    fresh_batched_rows = [
+        torch.tensor([0.9, 0.1, 0.0, 0.0], dtype=torch.float32),
+        torch.tensor([0.1, 0.9, 0.0, 0.0], dtype=torch.float32),
+        fresh_batched_extra_logits.clone(),
+    ]
+    target = FakeRefreshHFAdapter(
+        sessions_by_prefix={
+            tuple(prefix_before_round): FakeRefreshHFSession(
+                adapter=None,  # type: ignore[arg-type]
+                _prefix_token_ids=list(prefix_before_round),
+                _current_logits=torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=torch.float32),
+                _past_key_values="fresh-before-cache",
+                _next_cache_position=len(prefix_before_round),
+                _append_plans={
+                    tuple([deferred_target_token_id, *proposed_ids]): (
+                        fresh_batched_rows,
+                        fresh_batched_extra_logits.clone(),
+                        "fresh-batched-cache",
+                    )
+                },
+            ),
+            tuple(current_prefix): FakeRefreshHFSession(
+                adapter=None,  # type: ignore[arg-type]
+                _prefix_token_ids=list(current_prefix),
+                _current_logits=fresh_full_extra_logits.clone(),
+                _past_key_values="fresh-full-cache",
+                _next_cache_position=len(current_prefix),
+            ),
+        }
+    )
+    for session in target.sessions_by_prefix.values():
+        session.adapter = target
+
+    draft = FakeRefreshHFAdapter(sessions_by_prefix={})
+    live_session = FakeRefreshHFSession(
+        adapter=target,
+        _prefix_token_ids=list(current_prefix),
+        _current_logits=live_extra_logits.clone(),
+        _past_key_values="live-cache",
+        _next_cache_position=len(current_prefix),
+    )
+    target_round_logits = [
+        torch.tensor([0.9, 0.1, 0.0, 0.0], dtype=torch.float32),
+        torch.tensor([0.1, 0.9, 0.0, 0.0], dtype=torch.float32),
+        live_extra_logits.clone(),
+    ]
+    return (
+        draft,
+        target,
+        live_session,
+        target_round_logits,
+        deferred_target_token_id,
+        proposed_ids,
+        fresh_batched_extra_logits.clone(),
+    )
 
 
 @dataclass

@@ -17,7 +17,7 @@ from .acceptance import (
     resolve_previous_round_state_label_from_summary,
 )
 from .adapters.base import ModelAdapter, ModelSession, ensure_tokenizer_compatible
-from .adapters.hf import HFModelAdapter
+from .adapters.hf import HFModelAdapter, HFModelSession
 from .config import DecodeConfig, SamplingConfig
 from .exceptions import InvalidProbabilityError
 from .forward_breakdown import forward_breakdown_scope
@@ -1966,6 +1966,13 @@ class SpeculativeDecoder:
         metrics.record_target_call(
             verification_session.append_tokens_call_count(verification_ids)
         )
+        target_round_logits = self._maybe_refresh_live_target_extra_logits(
+            target_session=target_session,
+            target_round_logits=target_round_logits,
+            deferred_target_token_id=deferred_target_token_id,
+            proposed_ids=proposed_ids,
+            metrics=metrics,
+        )
         return (
             target_round_logits,
             verification_prefix_length,
@@ -1973,6 +1980,79 @@ class SpeculativeDecoder:
             verification_session,
             verification_leading_token_ids,
         )
+
+    @profiled("decoder.refresh_live_target_extra_logits")
+    def _maybe_refresh_live_target_extra_logits(
+        self,
+        *,
+        target_session: ModelSession,
+        target_round_logits: list[torch.Tensor],
+        deferred_target_token_id: int | None,
+        proposed_ids: Sequence[int],
+        metrics: MetricsTracker,
+    ) -> list[torch.Tensor]:
+        # Keep this repair intentionally narrow. It only applies to the maintained
+        # HF greedy cached-batched path, and only when the extra-token row shows a
+        # low-gap live drift while fresh batched/full references agree on the top-1.
+        if deferred_target_token_id is None:
+            return target_round_logits
+        if not target_round_logits:
+            return target_round_logits
+        if not self._uses_deterministic_greedy_verify():
+            return target_round_logits
+        if self.decode_config.target_verify_mode != "cached_batched":
+            return target_round_logits
+        if not isinstance(self.target_model, HFModelAdapter):
+            return target_round_logits
+        if not isinstance(target_session, HFModelSession):
+            return target_round_logits
+        if not target_session.supports_rewind:
+            return target_round_logits
+
+        live_extra_logits = target_round_logits[-1]
+        _, live_extra_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(
+            live_extra_logits
+        )
+        if live_extra_logit_gap > 0.125:
+            return target_round_logits
+
+        verification_ids = [
+            int(deferred_target_token_id),
+            *[int(token_id) for token_id in proposed_ids],
+        ]
+        current_prefix_token_ids = list(target_session.prefix_token_ids)
+        if len(current_prefix_token_ids) < len(verification_ids):
+            return target_round_logits
+        prefix_before_round = current_prefix_token_ids[: -len(verification_ids)]
+
+        fresh_batched_session = self.target_model.start_session(prefix_before_round)
+        fresh_batched_rows = fresh_batched_session.append_tokens(verification_ids)
+        metrics.record_target_call(
+            1 + fresh_batched_session.append_tokens_call_count(verification_ids)
+        )
+        fresh_extra_logits = fresh_batched_rows[-1]
+
+        fresh_full_session = self.target_model.start_session(current_prefix_token_ids)
+        fresh_full_extra_logits = fresh_full_session.current_logits
+        metrics.record_target_call()
+
+        live_extra_token_id = self._greedy_token_id_from_logits(live_extra_logits)
+        fresh_batched_extra_token_id = self._greedy_token_id_from_logits(fresh_extra_logits)
+        fresh_full_extra_token_id = self._greedy_token_id_from_logits(fresh_full_extra_logits)
+        if (
+            fresh_batched_extra_token_id != fresh_full_extra_token_id
+            or live_extra_token_id == fresh_batched_extra_token_id
+        ):
+            return target_round_logits
+
+        target_session._past_key_values = fresh_batched_session._past_key_values
+        target_session._current_logits = fresh_batched_session._current_logits
+        target_session._prefix_token_ids = list(fresh_batched_session._prefix_token_ids)
+        target_session._next_cache_position = fresh_batched_session._next_cache_position
+
+        refreshed_target_round_logits = list(target_round_logits)
+        refreshed_target_round_logits[-1] = fresh_extra_logits.clone()
+        return refreshed_target_round_logits
 
     @profiled("decoder.advance_draft_after_single_step_accept")
     def _advance_draft_session_after_single_step_accept(

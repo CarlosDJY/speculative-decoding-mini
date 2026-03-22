@@ -1528,3 +1528,76 @@
   - `43 passed`
 - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m ruff check src/specdec tests`
   - passed
+
+## 2026-03-23: narrow extra-row live refresh follow-up
+
+### Actions taken
+
+- Re-probed the clean live-drift prompts more precisely and split the signal into:
+  - live pre-round logits vs fresh full-prefix logits
+  - fresh batched extra-row logits vs fresh full-prefix logits
+  - live extra-row logits vs fresh batched extra-row logits
+- Confirmed on `prompt_9` that:
+  - fresh batched and fresh full still agreed on the extra-row top-1
+  - but live cached state drifted away from both
+- Confirmed on `prompt_6` that the same failure mode exists, but with a slightly
+  larger live extra-row gap:
+  - `0.125`
+- Spiked and rejected one more root-cause-ish idea:
+  - always pass explicit `cache_position` on the dynamic HF path
+  - this did not change the observed drift pattern
+- Landed a narrow code-path repair in:
+  - `src/specdec/decoder.py`
+  - helper:
+    - `_maybe_refresh_live_target_extra_logits(...)`
+- Added focused unit tests in:
+  - `tests/test_decoder_greedy.py`
+
+### Final trigger rule kept in code
+
+- only on the maintained HF greedy cached-batched path
+- only when there is a deferred target token
+- only for the extra-token logits row
+- only when:
+  - live extra-row gap is `<= 0.125`
+  - fresh batched and fresh full references agree on the top-1
+  - live disagrees with that shared top-1
+
+### Validation
+
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_decoder_greedy.py -q`
+  - `45 passed`
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest -q`
+  - `164 passed`
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m ruff check src/specdec tests`
+  - passed
+
+### Real-model result
+
+- Artifact:
+  - `outputs/analysis/live_target_extra_refresh_followup_20260323/live_target_extra_refresh_followup_summary.json`
+- Exact prompt-set correctness improved:
+  - `6 / 10 -> 8 / 10`
+- Repaired:
+  - `prompt_6`
+  - `prompt_9`
+- Remaining mismatches:
+  - `prompt_3`
+  - `prompt_10`
+- Refresh events on the 10-prompt file:
+  - `2`
+- Total prompt-set wall-clock in the follow-up script:
+  - exact:
+    - `17.339 s`
+  - speculative:
+    - `20.284 s`
+
+### Outcome
+
+- This is the first refresh-style repair that improved exact correctness without
+  reintroducing the earlier broad regression pattern.
+- It is still intentionally narrow:
+  - it only addresses the live extra-token drift bucket
+  - it does not fix:
+    - correction-row live drift on `prompt_3`
+    - fresh cached-batched verify mismatch on `prompt_10`
