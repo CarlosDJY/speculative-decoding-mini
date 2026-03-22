@@ -25,9 +25,17 @@ not just one hand-picked prompt.
 ## Status
 
 - implementation: complete
-- tests: pending full-suite rerun
+- tests: complete
 - documentation: complete
 - git sync: pending
+
+## Validation
+
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+  - passed
+  - `161 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+  - passed
 
 ## Key Outcome
 

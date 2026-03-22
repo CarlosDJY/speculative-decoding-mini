@@ -18,6 +18,11 @@
 - Wrote:
   - `.codex/research/proposal_policy_prompt_set_compare_20260323.md`
   - `.codex/plans/proposal_policy_prompt_set_compare_20260323.md`
+- Validation:
+  - `pytest -q`
+    - passed
+    - `161 passed`
+  - `ruff check src/specdec tests`
+    - passed
 - Pending at this point:
-  - full validation rerun
   - git commit
