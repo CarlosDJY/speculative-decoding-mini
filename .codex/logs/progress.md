@@ -899,3 +899,73 @@
   - controller features that explicitly price draft continuation cost against
     acceptance quality
   - without jumping to a heavier learned model too early
+
+## Session: 2026-03-23 Logit-Space Quality Signal Follow-Up
+
+### Actions taken
+- Continued on the interpretable-controller line instead of introducing a learned
+  neural controller.
+- Upgraded the round-level observed-quality signal inside `src/specdec/decoder.py`:
+  - from additive probability residuals
+  - to logit-space quality shifts applied to future acceptance priors
+- Kept the existing public knob:
+  - `proposal_cost_model_observed_quality_weight`
+- Added / updated focused regression coverage in:
+  - `tests/test_decoder_greedy.py`
+    - direct logit-space shift identity
+    - round-level quality-signal discount behavior under the new math
+- Added a maintained config for the promising real-model point:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv40_quality_0_5_20260323.yaml`
+- Ran:
+  - targeted pytest set
+  - full `pytest`
+  - `ruff check src/specdec tests`
+- Ran a real-model quality-weight sweep with:
+  - `0.5`
+  - `1.0`
+  - `2.0`
+- Saved sweep summary:
+  - `outputs/analysis/quality_signal_compare_20260323/quality_weight_compare_summary.json`
+- Ran a higher-repeat shared-process confirmation compare on the new `0.5` config.
+
+### Main artifacts
+- `outputs/analysis/quality_signal_compare_20260323/quality_weight_compare_summary.json`
+- `outputs/analysis/quality_signal_compare_20260323/benchmark_proposal_policy_compare_20260323_024816_729585.json`
+
+### Outcome
+- The logit-space quality signal is meaningfully better behaved than the earlier
+  additive residual version.
+- On the maintained SmolLM2 speculative path:
+  - `quality_weight = 0.5`
+    - improved wall-clock over heuristic
+  - `quality_weight = 1.0`
+    - too aggressive and worse
+  - `quality_weight = 2.0`
+    - also worse
+- Confirmed 7-run compare:
+  - heuristic:
+    - `~1.7110 s`
+    - `29` target calls
+    - `41` draft calls
+  - logit-shift quality controller (`weight = 0.5`):
+    - `~1.6807 s`
+    - `27` target calls
+    - `43` draft calls
+- So the controller now has a new maintained speculative baseline that beats the
+  heuristic baseline on wall-clock in this compare.
+- Honest status:
+  - target-only still remains faster:
+    - `~1.5431 s`
+  - therefore the project has improved the speculative controller, but has not yet
+    crossed the final end-to-end wall-clock boundary versus target-only
+
+### Updated next-step framing
+- Keep the `quality_weight = 0.5` logit-shift controller as the new controller-side
+  reference point.
+- The next high-value question is no longer "can quality signals help at all?"
+  but rather:
+  - how to turn this controller-side gain into an actual win over target-only
+- The most promising next branch from here is:
+  - revisit runtime-side cost terms using this stronger controller baseline
+  - especially whether target verify and draft append costs should be refreshed and
+    retuned around the new quality-aware operating point

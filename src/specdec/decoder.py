@@ -975,7 +975,10 @@ class SpeculativeDecoder:
             previous_round_state_label=previous_round_state_label,
             step_index=step_index,
         )
-        adjusted_future_prior = min(1.0, max(0.0, future_prior + quality_adjustment))
+        adjusted_future_prior = self._shift_probability_by_logit(
+            probability=future_prior,
+            logit_shift=quality_adjustment,
+        )
         adjusted_future_prior = self._clamp_cumulative_accept_probability(
             probability=adjusted_future_prior,
             previous_cumulative_accept_probability=previous_cumulative_accept_probability,
@@ -1041,7 +1044,10 @@ class SpeculativeDecoder:
             step_weight = float(step_index)
             weighted_residual_total += (
                 step_weight
-                * (observed_accept_probability - prior_accept_probability)
+                * (
+                    self._probability_to_logit(observed_accept_probability)
+                    - self._probability_to_logit(prior_accept_probability)
+                )
             )
             total_weight += step_weight
         if total_weight <= 0.0:
@@ -1380,6 +1386,22 @@ class SpeculativeDecoder:
         if previous_cumulative_accept_probability is None:
             return clamped_probability
         return min(clamped_probability, float(previous_cumulative_accept_probability))
+
+    def _shift_probability_by_logit(
+        self,
+        *,
+        probability: float,
+        logit_shift: float,
+    ) -> float:
+        if logit_shift == 0.0:
+            return min(1.0, max(0.0, float(probability)))
+        shifted_logit = self._probability_to_logit(probability) + float(logit_shift)
+        return 1.0 / (1.0 + math.exp(-shifted_logit))
+
+    def _probability_to_logit(self, probability: float) -> float:
+        epsilon = 1e-6
+        clamped_probability = min(1.0 - epsilon, max(epsilon, float(probability)))
+        return math.log(clamped_probability / (1.0 - clamped_probability))
 
     def _resolve_round_level_target_verify_ms(self, proposal_length: int) -> float:
         verify_ms_by_length = (

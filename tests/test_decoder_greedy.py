@@ -670,7 +670,7 @@ def test_round_level_cost_model_controller_can_discount_future_prior_with_observ
         target,
         decode_config=DecodeConfig(
             **common_kwargs,
-            proposal_cost_model_observed_quality_weight=2.0,
+            proposal_cost_model_observed_quality_weight=4.0,
         ),
         sampling_config=sampling_config,
         seed=7,
@@ -684,6 +684,29 @@ def test_round_level_cost_model_controller_can_discount_future_prior_with_observ
     assert without_quality_signal.selected_total_length == 2
     assert with_quality_signal.selected_total_length == 1
     assert with_quality_signal.quality_adjustment < 0.0
+
+
+def test_round_level_quality_adjustment_uses_logit_space_shift() -> None:
+    draft, target = _build_identical_batched_count_models()
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+
+    shifted_probability = decoder._shift_probability_by_logit(
+        probability=0.6,
+        logit_shift=decoder._probability_to_logit(0.3)
+        - decoder._probability_to_logit(0.6),
+    )
+
+    assert shifted_probability == pytest.approx(0.3, abs=1e-6)
 
 
 def test_round_level_expected_emitted_tokens_uses_cumulative_acceptance_probabilities(

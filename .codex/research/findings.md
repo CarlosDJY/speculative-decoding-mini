@@ -2953,3 +2953,56 @@
   - but on this maintained runtime stack, the saved target work is still eaten back
     by extra draft work often enough that heuristic remains the safer wall-clock
     baseline
+
+## 2026-03-23 Logit-Space Quality Signal Addendum
+
+- Upgraded the round-level controller's observed-quality signal from:
+  - additive probability residual
+  - to:
+    - logit-space posterior shift on future acceptance priors
+- The maintained controller still uses the existing knob:
+  - `proposal_cost_model_observed_quality_weight`
+- But the meaning is now better aligned with calibrated probability shaping:
+  - measure observed-vs-prior quality in logit space
+  - apply the averaged logit shift to future prior acceptance probabilities
+  - clamp the result back into monotone cumulative acceptance form
+- Added direct regression coverage for the new math in:
+  - `tests/test_decoder_greedy.py`
+    - logit-space shift identity
+    - updated round-level quality-signal test
+- Validation:
+  - `pytest`
+    - pass
+  - `ruff check src/specdec tests`
+    - pass
+- Real-model sweep artifact:
+  - `outputs/analysis/quality_signal_compare_20260323/quality_weight_compare_summary.json`
+- Tested weights on the maintained SmolLM2 path:
+  - `0.5`
+    - controller wall-clock improved over heuristic
+  - `1.0`
+    - over-discounted and became worse
+  - `2.0`
+    - also worse
+- Confirmed config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv40_quality_0_5_20260323.yaml`
+- Confirmed 7-run shared-process artifact:
+  - `outputs/analysis/quality_signal_compare_20260323/benchmark_proposal_policy_compare_20260323_024816_729585.json`
+- Confirmed read-back:
+  - heuristic:
+    - `~1.7110 s`
+    - `target_calls = 29`
+    - `draft_calls = 41`
+    - `acceptance = 90.24%`
+  - logit-shift quality controller (`weight = 0.5`):
+    - `~1.6807 s`
+    - `target_calls = 27`
+    - `draft_calls = 43`
+    - `acceptance = 88.37%`
+- Main interpretation:
+  - the new quality signal is not just theoretically cleaner; it is now producing a
+    real wall-clock improvement against the heuristic baseline on the maintained
+    speculative path
+  - however, target-only is still faster than both speculative variants on this run
+  - so this is a meaningful controller win, but not yet the end-to-end runtime win
+    we ultimately want
