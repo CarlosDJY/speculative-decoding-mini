@@ -1377,3 +1377,44 @@
 - Later study should be easier because the controller line is now separated from:
   - the earlier correctness recovery phase
   - the earlier runtime deep-dive phase
+
+## 2026-03-23: prompt-set dual correctness reporting
+
+### Actions taken
+
+- Finished the previously half-complete benchmark correctness refactor.
+- Upgraded prompt-set compare correctness from a single flattened result to a
+  dual-reference report:
+  - `exact_full_forward`
+  - `incremental_cached`
+- Kept the primary-reference alias fields for compatibility with existing JSON
+  consumers.
+- Updated the prompt-set compare CLI table so both reference kernels are shown.
+- Extended regression coverage in:
+  - `tests/test_benchmarking.py`
+
+### Files touched
+
+- `src/specdec/benchmarking.py`
+- `src/specdec/cli.py`
+- `src/specdec/schemas.py`
+- `tests/test_benchmarking.py`
+- `.codex/research/findings.md`
+
+### Validation
+
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_benchmarking.py tests/test_cli.py -q`
+  - `28 passed`
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m ruff check src/specdec tests`
+  - passed
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest -q`
+  - `162 passed`
+
+### Outcome
+
+- We can now read benchmark correctness in a semantically clean way:
+  - top-level correctness answers: “does it match the configured primary
+    reference kernel?”
+  - nested correctness answers: “how does it compare against each kernel?”
+- This does not fix the speculative mismatch itself, but it removes an important
+  source of ambiguity before deeper runtime or correctness work continues.

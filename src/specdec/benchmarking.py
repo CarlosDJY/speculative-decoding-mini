@@ -19,7 +19,12 @@ from .acceptance import (
     resolve_draft_layer_variant_label,
 )
 from .adapters.hf import HFModelAdapter
-from .autoregressive import generate_autoregressive_result, resolve_target_only_reference_kernel
+from .autoregressive import (
+    generate_autoregressive_exact_result,
+    generate_autoregressive_incremental_result,
+    generate_autoregressive_result,
+    resolve_target_only_reference_kernel,
+)
 from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
 from .learned_controller import (
@@ -37,12 +42,18 @@ from .profiling import profiling_session
 from .schemas import (
     BenchmarkComparison,
     BenchmarkCorrectness,
+    BenchmarkCorrectnessReport,
     BenchmarkReport,
     BenchmarkRunResult,
     GenerationResult,
 )
 
 ProfileMode = Literal["target_only", "speculative", "both"]
+CorrectnessReferenceKernel = Literal["exact_full_forward", "incremental_cached"]
+CORRECTNESS_REFERENCE_KERNELS: tuple[CorrectnessReferenceKernel, ...] = (
+    "exact_full_forward",
+    "incremental_cached",
+)
 
 
 @dataclass(frozen=True)
@@ -245,12 +256,21 @@ def benchmark_transformers_config(
         target_only = interleaved.scenarios["target_only"]
         speculative = interleaved.scenarios["speculative"]
         prompt_length_tokens = len(prompt_ids)
-        correctness = _build_correctness(
-            target,
-            interleaved.first_results["target_only"],
-            interleaved.first_results["speculative"],
-        )
         target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=interleaved.first_results["target_only"],
+        )
+        correctness = _build_correctness_report(
+            target,
+            target_only_by_reference=target_only_by_reference,
+            speculative=interleaved.first_results["speculative"],
+            primary_reference_kernel=target_only_reference_kernel,
+        )
 
         comparison = _build_comparison_against_target_only(
             target_only=target_only.summary,
@@ -383,6 +403,15 @@ def benchmark_transformers_logit_gap_compare_config(
         )
         target_only = interleaved.scenarios["target_only"]
         target_only_first = interleaved.first_results["target_only"]
+        target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=target_only_first,
+        )
         speculative_by_variant: dict[str, dict] = {}
         speculative_runs_by_variant: dict[str, list[dict]] = {}
         speculative_stats_by_variant: dict[str, dict] = {}
@@ -408,10 +437,11 @@ def benchmark_transformers_logit_gap_compare_config(
                 )
             )
             correctness_by_variant[variant_name] = asdict(
-                _build_correctness(
+                _build_correctness_report(
                     target,
-                    target_only_first,
-                    interleaved.first_results[scenario_key],
+                    target_only_by_reference=target_only_by_reference,
+                    speculative=interleaved.first_results[scenario_key],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
             )
 
@@ -427,9 +457,7 @@ def benchmark_transformers_logit_gap_compare_config(
                 **_shared_generation_config_payload(config),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    config.decode
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": config.draft_model.model_name,
                 "target_model": config.target_model.model_name,
                 "draft_cache_implementation": config.draft_model.cache_implementation,
@@ -544,6 +572,15 @@ def benchmark_transformers_round_gating_compare_config(
         )
         target_only = interleaved.scenarios["target_only"]
         target_only_first = interleaved.first_results["target_only"]
+        target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=target_only_first,
+        )
         speculative_by_variant: dict[str, dict] = {}
         speculative_runs_by_variant: dict[str, list[dict]] = {}
         speculative_stats_by_variant: dict[str, dict] = {}
@@ -569,10 +606,11 @@ def benchmark_transformers_round_gating_compare_config(
                 )
             )
             correctness_by_variant[variant_name] = asdict(
-                _build_correctness(
+                _build_correctness_report(
                     target,
-                    target_only_first,
-                    interleaved.first_results[scenario_key],
+                    target_only_by_reference=target_only_by_reference,
+                    speculative=interleaved.first_results[scenario_key],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
             )
 
@@ -592,9 +630,7 @@ def benchmark_transformers_round_gating_compare_config(
                 **_shared_generation_config_payload(config),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    config.decode
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": config.draft_model.model_name,
                 "target_model": config.target_model.model_name,
                 "draft_cache_implementation": config.draft_model.cache_implementation,
@@ -723,6 +759,17 @@ def benchmark_transformers_proposal_policy_compare_configs(
         )
         target_only = interleaved.scenarios["target_only"]
         target_only_first = interleaved.first_results["target_only"]
+        target_only_reference_kernel = resolve_target_only_reference_kernel(
+            shared_config.decode
+        )
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=shared_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+            primary_result=target_only_first,
+        )
         speculative_by_variant: dict[str, dict] = {}
         speculative_runs_by_variant: dict[str, list[dict]] = {}
         speculative_stats_by_variant: dict[str, dict] = {}
@@ -747,10 +794,11 @@ def benchmark_transformers_proposal_policy_compare_configs(
                 )
             )
             correctness_by_variant[variant_name] = asdict(
-                _build_correctness(
+                _build_correctness_report(
                     target,
-                    target_only_first,
-                    interleaved.first_results[scenario_key],
+                    target_only_by_reference=target_only_by_reference,
+                    speculative=interleaved.first_results[scenario_key],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
             )
 
@@ -766,9 +814,7 @@ def benchmark_transformers_proposal_policy_compare_configs(
                 **_shared_generation_config_payload(shared_config),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    shared_config.decode
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": shared_config.draft_model.model_name,
                 "target_model": shared_config.target_model.model_name,
                 "draft_cache_implementation": shared_config.draft_model.cache_implementation,
@@ -873,7 +919,8 @@ def benchmark_transformers_proposal_policy_prompt_set_compare_configs(
     speculative_runs_by_variant: dict[str, list[BenchmarkRunResult]] = {
         variant_name: [] for variant_name in variant_names
     }
-    correctness_by_variant: dict[str, list[BenchmarkCorrectness]] = {
+    target_only_reference_kernel = resolve_target_only_reference_kernel(shared_config.decode)
+    correctness_by_variant: dict[str, list[BenchmarkCorrectnessReport]] = {
         variant_name: [] for variant_name in variant_names
     }
     prompt_runs: dict[str, dict[str, object]] = {}
@@ -914,6 +961,14 @@ def benchmark_transformers_proposal_policy_prompt_set_compare_configs(
             )
             prompt_target_only = interleaved.scenarios["target_only"]
             prompt_target_only_first = interleaved.first_results["target_only"]
+            prompt_target_only_by_reference = _build_target_only_reference_results(
+                target,
+                prompt_ids,
+                decode_config=shared_config.decode,
+                sampling_config=shared_config.sampling,
+                seed=shared_config.seed,
+                primary_result=prompt_target_only_first,
+            )
             target_only_runs.extend(prompt_target_only.runs)
 
             prompt_speculative_by_variant: dict[str, dict] = {}
@@ -927,10 +982,11 @@ def benchmark_transformers_proposal_policy_prompt_set_compare_configs(
                 scenario_key = f"speculative_{variant_name}"
                 scenario = interleaved.scenarios[scenario_key]
                 speculative_runs_by_variant[variant_name].extend(scenario.runs)
-                correctness = _build_correctness(
+                correctness = _build_correctness_report(
                     target,
-                    prompt_target_only_first,
-                    interleaved.first_results[scenario_key],
+                    target_only_by_reference=prompt_target_only_by_reference,
+                    speculative=interleaved.first_results[scenario_key],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
                 correctness_by_variant[variant_name].append(correctness)
                 prompt_speculative_by_variant[variant_name] = asdict(scenario.summary)
@@ -1010,8 +1066,9 @@ def benchmark_transformers_proposal_policy_prompt_set_compare_configs(
                 )
             )
             correctness_by_variant_payload[variant_name] = (
-                _build_prompt_set_correctness_payload(
-                    correctness_by_variant[variant_name]
+                _build_prompt_set_correctness_report_payload(
+                    correctness_by_variant[variant_name],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
             )
             if variant_name != "heuristic":
@@ -1232,11 +1289,23 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
         )
         target_only = interleaved.scenarios["target_only"]
         target_only_first = interleaved.first_results["target_only"]
-        heuristic = interleaved.scenarios["speculative_heuristic"]
-        heuristic_correctness = _build_correctness(
+        target_only_reference_kernel = resolve_target_only_reference_kernel(
+            shared_config.decode
+        )
+        target_only_by_reference = _build_target_only_reference_results(
             target,
-            target_only_first,
-            interleaved.first_results["speculative_heuristic"],
+            prompt_ids,
+            decode_config=shared_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+            primary_result=target_only_first,
+        )
+        heuristic = interleaved.scenarios["speculative_heuristic"]
+        heuristic_correctness = _build_correctness_report(
+            target,
+            target_only_by_reference=target_only_by_reference,
+            speculative=interleaved.first_results["speculative_heuristic"],
+            primary_reference_kernel=target_only_reference_kernel,
         )
         joint_variants: dict[str, dict] = {}
         ranking_rows: list[dict[str, object]] = []
@@ -1248,10 +1317,11 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
                 target_only=target_only.summary,
                 speculative=scenario.summary,
             )
-            correctness = _build_correctness(
+            correctness = _build_correctness_report(
                 target,
-                target_only_first,
-                interleaved.first_results[scenario_key],
+                target_only_by_reference=target_only_by_reference,
+                speculative=interleaved.first_results[scenario_key],
+                primary_reference_kernel=target_only_reference_kernel,
             )
             effect_vs_heuristic = _build_round_controller_effect_vs_heuristic(
                 heuristic=heuristic.summary,
@@ -1325,9 +1395,7 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
                 **_shared_generation_config_payload(shared_config),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    shared_config.decode
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": shared_config.draft_model.model_name,
                 "target_model": shared_config.target_model.model_name,
                 "draft_cache_implementation": shared_config.draft_model.cache_implementation,
@@ -1439,6 +1507,15 @@ def benchmark_transformers_draft_layer_sweep_config(
             warmup_runs=warmup_runs,
             repeat_runs=repeat_runs,
         )
+        target_only_reference_kernel = resolve_target_only_reference_kernel(decode_config)
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=decode_config,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=target_only_first,
+        )
 
         speculative_by_variant: dict[str, dict] = {}
         speculative_runs_by_variant: dict[str, list[dict]] = {}
@@ -1484,10 +1561,11 @@ def benchmark_transformers_draft_layer_sweep_config(
                     )
                 )
                 correctness_by_variant[variant_name] = asdict(
-                    _build_correctness(
+                    _build_correctness_report(
                         target,
-                        target_only_first,
-                        first_result,
+                        target_only_by_reference=target_only_by_reference,
+                        speculative=first_result,
+                        primary_reference_kernel=target_only_reference_kernel,
                     )
                 )
             finally:
@@ -1504,9 +1582,7 @@ def benchmark_transformers_draft_layer_sweep_config(
                 ),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    decode_config
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": config.draft_model.model_name,
                 "target_model": config.target_model.model_name,
                 "draft_cache_implementation": config.draft_model.cache_implementation,
@@ -1616,6 +1692,15 @@ def benchmark_transformers_gamma_sweep_config(
         )
         target_only = interleaved.scenarios["target_only"]
         target_only_first = interleaved.first_results["target_only"]
+        target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+        target_only_by_reference = _build_target_only_reference_results(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=target_only_first,
+        )
         comparisons: dict[str, dict] = {}
         speculative_by_gamma: dict[str, dict] = {}
         speculative_runs_by_gamma: dict[str, list[dict]] = {}
@@ -1639,10 +1724,11 @@ def benchmark_transformers_gamma_sweep_config(
                 )
             )
             correctness_by_gamma[str(gamma)] = asdict(
-                _build_correctness(
+                _build_correctness_report(
                     target,
-                    target_only_first,
-                    interleaved.first_results[scenario_key],
+                    target_only_by_reference=target_only_by_reference,
+                    speculative=interleaved.first_results[scenario_key],
+                    primary_reference_kernel=target_only_reference_kernel,
                 )
             )
 
@@ -1655,9 +1741,7 @@ def benchmark_transformers_gamma_sweep_config(
                 **_shared_generation_config_payload(config),
                 "warmup_runs": warmup_runs,
                 "repeat_runs": repeat_runs,
-                "target_only_reference_kernel": resolve_target_only_reference_kernel(
-                    config.decode
-                ),
+                "target_only_reference_kernel": target_only_reference_kernel,
                 "draft_model": config.draft_model.model_name,
                 "target_model": config.target_model.model_name,
                 "draft_cache_implementation": config.draft_model.cache_implementation,
@@ -3058,6 +3142,90 @@ def _build_correctness(
     )
 
 
+def _generate_target_only_reference_result(
+    target: HFModelAdapter,
+    prompt_ids: Sequence[int],
+    *,
+    decode_config: DecodeConfig,
+    sampling_config,
+    seed: int | None,
+    reference_kernel: CorrectnessReferenceKernel,
+) -> GenerationResult:
+    if reference_kernel == "exact_full_forward":
+        return generate_autoregressive_exact_result(
+            target,
+            prompt_ids,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=seed,
+        )
+    if reference_kernel == "incremental_cached":
+        return generate_autoregressive_incremental_result(
+            target,
+            prompt_ids,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=seed,
+        )
+    raise ValueError(f"Unsupported correctness reference kernel: {reference_kernel}")
+
+
+def _build_target_only_reference_results(
+    target: HFModelAdapter,
+    prompt_ids: Sequence[int],
+    *,
+    decode_config: DecodeConfig,
+    sampling_config,
+    seed: int | None,
+    primary_result: GenerationResult | None = None,
+) -> dict[CorrectnessReferenceKernel, GenerationResult]:
+    primary_reference_kernel = resolve_target_only_reference_kernel(decode_config)
+    references: dict[CorrectnessReferenceKernel, GenerationResult] = {}
+    if primary_result is not None:
+        references[primary_reference_kernel] = primary_result
+
+    for reference_kernel in CORRECTNESS_REFERENCE_KERNELS:
+        if reference_kernel in references:
+            continue
+        if not isinstance(target, HFModelAdapter):
+            references[reference_kernel] = references[primary_reference_kernel]
+            continue
+        references[reference_kernel] = _generate_target_only_reference_result(
+            target,
+            prompt_ids,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=seed,
+            reference_kernel=reference_kernel,
+        )
+    return references
+
+
+def _build_correctness_report(
+    target: HFModelAdapter,
+    *,
+    target_only_by_reference: dict[CorrectnessReferenceKernel, GenerationResult],
+    speculative: GenerationResult,
+    primary_reference_kernel: CorrectnessReferenceKernel,
+) -> BenchmarkCorrectnessReport:
+    by_reference_kernel = {
+        reference_kernel: _build_correctness(
+            target,
+            target_only,
+            speculative,
+        )
+        for reference_kernel, target_only in target_only_by_reference.items()
+    }
+    primary_correctness = by_reference_kernel[primary_reference_kernel]
+    return BenchmarkCorrectnessReport(
+        reference_kernel=primary_reference_kernel,
+        token_ids_match=primary_correctness.token_ids_match,
+        generated_text_match=primary_correctness.generated_text_match,
+        full_text_match=primary_correctness.full_text_match,
+        by_reference_kernel=by_reference_kernel,
+    )
+
+
 def _build_comparison_against_target_only(
     *,
     target_only: BenchmarkRunResult,
@@ -3397,6 +3565,28 @@ def _build_prompt_set_correctness_payload(
     }
 
 
+def _build_prompt_set_correctness_report_payload(
+    correctness_records: Sequence[BenchmarkCorrectnessReport],
+    *,
+    primary_reference_kernel: CorrectnessReferenceKernel,
+) -> dict[str, object]:
+    if not correctness_records:
+        raise ValueError("Expected at least one correctness record.")
+
+    by_reference_kernel = {
+        reference_kernel: _build_prompt_set_correctness_payload(
+            [record.by_reference_kernel[reference_kernel] for record in correctness_records]
+        )
+        for reference_kernel in CORRECTNESS_REFERENCE_KERNELS
+    }
+    primary_payload = by_reference_kernel[primary_reference_kernel]
+    return {
+        "reference_kernel": primary_reference_kernel,
+        **primary_payload,
+        "by_reference_kernel": by_reference_kernel,
+    }
+
+
 def _format_positive_float_slug(value: float) -> str:
     text = f"{float(value):.6f}".rstrip("0").rstrip(".")
     if not text:
@@ -3613,7 +3803,7 @@ def _measure_prompt_length_tokens(config: TransformersRunConfig) -> int:
         _release_models(target)
 
 
-def _measure_correctness(config: TransformersRunConfig) -> BenchmarkCorrectness:
+def _measure_correctness(config: TransformersRunConfig) -> BenchmarkCorrectnessReport:
     draft = HFModelAdapter.from_pretrained(config.draft_model)
     target = HFModelAdapter.from_pretrained(config.target_model)
     prompt_ids = target.encode(config.prompt)
@@ -3633,10 +3823,20 @@ def _measure_correctness(config: TransformersRunConfig) -> BenchmarkCorrectness:
             sampling_config=config.sampling,
             seed=config.seed,
         )
-        return _build_correctness(
+        target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+        target_only_by_reference = _build_target_only_reference_results(
             target,
-            target_only,
-            decoder.generate(prompt_ids, collect_traces=False),
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+            primary_result=target_only,
+        )
+        return _build_correctness_report(
+            target,
+            target_only_by_reference=target_only_by_reference,
+            speculative=decoder.generate(prompt_ids, collect_traces=False),
+            primary_reference_kernel=target_only_reference_kernel,
         )
     finally:
         _release_models(draft, target)

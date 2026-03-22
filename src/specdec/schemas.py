@@ -151,9 +151,18 @@ class BenchmarkCorrectness:
 
 
 @dataclass(frozen=True)
+class BenchmarkCorrectnessReport:
+    reference_kernel: str
+    token_ids_match: bool
+    generated_text_match: bool
+    full_text_match: bool
+    by_reference_kernel: dict[str, BenchmarkCorrectness]
+
+
+@dataclass(frozen=True)
 class BenchmarkReport:
     config: dict
     target_only: BenchmarkRunResult
     speculative: BenchmarkRunResult
     comparison: BenchmarkComparison
-    correctness: BenchmarkCorrectness
+    correctness: BenchmarkCorrectnessReport

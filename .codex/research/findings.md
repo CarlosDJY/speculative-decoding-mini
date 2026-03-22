@@ -3314,3 +3314,38 @@
   - hardened `src/specdec/cli.py::_print_json_payload(...)` against Windows
     `UnicodeEncodeError`
   - added regression coverage in `tests/test_cli.py`
+
+## 2026-03-23 Dual Correctness Reporting Addendum
+
+- The benchmark layer now reports prompt-set correctness against both target-only
+  reference kernels at the same time:
+  - `exact_full_forward`
+  - `incremental_cached`
+- This was added specifically to separate two very different failure classes:
+  - reference-kernel mismatch
+  - live maintained-session drift
+- Engineering design:
+  - keep the existing top-level correctness booleans and prompt-set aggregates as
+    backward-compatible aliases for the primary reference kernel selected by
+    `resolve_target_only_reference_kernel(...)`
+  - add:
+    - `reference_kernel`
+    - `by_reference_kernel`
+  - do this both for:
+    - single-run benchmark correctness payloads
+    - prompt-set per-prompt correctness payloads
+    - prompt-set aggregate correctness payloads
+- Practical consequence:
+  - future prompt-set compare runs can say whether a mismatch is:
+    - wrong only against `exact_full_forward`
+    - wrong only against `incremental_cached`
+    - wrong against both
+  - without having to re-run ad hoc probes just to understand what the benchmark
+    correctness field meant
+- CLI follow-up:
+  - `benchmark-proposal-policy-prompt-set-compare-config` now prints both
+    reference summaries instead of only one flattened correctness row
+- Important non-goal:
+  - this change does not repair the maintained greedy speculative path itself
+  - it improves diagnostic quality so the remaining target drift / cached-verify
+    bugs can be analyzed without semantic ambiguity

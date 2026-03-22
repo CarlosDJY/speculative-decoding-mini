@@ -88,6 +88,26 @@ def _print_json_payload(payload: object) -> None:
         print(ascii_json)
 
 
+def _format_prompt_set_correctness_reference_summary(reference_payload: dict[str, object]) -> str:
+    prompt_count = int(reference_payload["prompt_count"])
+    return "\n".join(
+        [
+            (
+                f'ids {reference_payload["matching_token_ids_prompt_count"]}'
+                f"/{prompt_count}"
+            ),
+            (
+                f'gen {reference_payload["matching_generated_text_prompt_count"]}'
+                f"/{prompt_count}"
+            ),
+            (
+                f'full {reference_payload["matching_full_text_prompt_count"]}'
+                f"/{prompt_count}"
+            ),
+        ]
+    )
+
+
 @app.command("check-env")
 def check_env() -> None:
     payload = {
@@ -894,17 +914,18 @@ def benchmark_proposal_policy_prompt_set_compare_config(
 
     correctness = Table(title="Prompt-Set Correctness")
     correctness.add_column("Variant")
-    correctness.add_column("Prompts")
-    correctness.add_column("Token IDs")
-    correctness.add_column("Generated Text")
-    correctness.add_column("Full Text")
+    correctness.add_column("Primary Ref")
+    correctness.add_column("Exact Full Forward")
+    correctness.add_column("Incremental Cached")
     for variant_name_text, correctness_payload in payload["correctness_by_variant"].items():
+        by_reference_kernel = correctness_payload.get("by_reference_kernel", {})
+        exact_payload = by_reference_kernel.get("exact_full_forward", correctness_payload)
+        incremental_payload = by_reference_kernel.get("incremental_cached", correctness_payload)
         correctness.add_row(
             variant_name_text,
-            str(correctness_payload["prompt_count"]),
-            str(correctness_payload["all_prompts_token_ids_match"]),
-            str(correctness_payload["all_prompts_generated_text_match"]),
-            str(correctness_payload["all_prompts_full_text_match"]),
+            str(correctness_payload.get("reference_kernel", "N/A")),
+            _format_prompt_set_correctness_reference_summary(exact_payload),
+            _format_prompt_set_correctness_reference_summary(incremental_payload),
         )
 
     console.print(summary)

@@ -1157,8 +1157,25 @@ def test_benchmark_transformers_proposal_policy_prompt_set_compare_configs_build
         "runtime_aligned",
     ]
     assert payload["target_only_stats"]["run_count"] == 2
-    assert payload["correctness_by_variant"]["runtime_aligned"]["prompt_count"] == 2
-    assert payload["correctness_by_variant"]["runtime_aligned"]["all_prompts_full_text_match"]
+    runtime_aligned_correctness = payload["correctness_by_variant"]["runtime_aligned"]
+    assert runtime_aligned_correctness["reference_kernel"] == "exact_full_forward"
+    assert runtime_aligned_correctness["prompt_count"] == 2
+    assert runtime_aligned_correctness["all_prompts_full_text_match"]
+    assert (
+        runtime_aligned_correctness["by_reference_kernel"]["exact_full_forward"][
+            "all_prompts_full_text_match"
+        ]
+    )
+    assert (
+        runtime_aligned_correctness["by_reference_kernel"]["incremental_cached"][
+            "all_prompts_full_text_match"
+        ]
+    )
+    assert (
+        payload["prompt_runs"]["prompt_1"]["correctness_by_variant"]["runtime_aligned"][
+            "by_reference_kernel"
+        ]["exact_full_forward"]["full_text_match"]
+    )
     assert (
         payload["effect_vs_heuristic_by_variant"]["runtime_aligned"][
             "wall_time_sec_saved_by_round_controller"
