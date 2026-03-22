@@ -1074,3 +1074,109 @@
   - did not create a maintained config for it
   - kept the previously confirmed `fv42 + schedule3 + quality_weight 0.5`
     controller as the active speculative baseline
+
+## 2026-03-23: rejected `after_full_accept_draft_append_ms` follow-up
+
+- Prototyped a softer controller-side continuation penalty:
+  - `proposal_cost_model_after_full_accept_draft_append_ms`
+- Goal:
+  - after a fully accepted round, keep the controller in expected-cost mode but
+    price extra draft continuation more aggressively instead of using a hard stop
+- Coarse shared-process sweep artifact:
+  - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_sweep_summary.json`
+- Main coarse sweep read-back:
+  - maintained baseline controller:
+    - `~2.6244 s`
+    - `27` target calls
+    - `43` draft calls
+  - `after_full_accept_draft_append_ms = 29.5`:
+    - `~2.9110 s`
+    - `31` target calls
+    - `41` draft calls
+  - larger values were worse
+- Follow-up narrow sweep artifact:
+  - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_narrow_sweep_summary.json`
+- Caveat:
+  - the narrow sweep showed obvious system-level timing distortion, so it is not
+    trustworthy as a final ranking source
+- Decision:
+  - removed this experiment from the working tree
+  - did not create a maintained config for it
+  - kept the `fv42 + schedule3 + quality_weight 0.5` controller as the active
+    speculative baseline
+
+## 2026-03-23: `after_full_accept_draft_append_ms` sweeps also looked negative
+
+- Continued along the same controller goal:
+  - reduce draft single-token continuation specifically after an
+    `after_full_accept` round state
+- Reused the already-implemented round-controller knob:
+  - `proposal_cost_model_after_full_accept_draft_append_ms`
+- Semantics of this knob:
+  - keep the main draft append price unchanged
+  - but charge a higher continuation cost only when the next round starts from an
+    `after_full_accept` state
+- This is more principled than the rejected hard guardrail because it stays inside
+  the expected-cost objective instead of overriding the chosen plan afterward
+
+### Wide sweep
+
+- Artifact:
+  - `outputs/analysis/after_full_accept_draft_append_ms_sweep_20260323/after_full_accept_draft_append_ms_sweep_20260323_035959_325429.json`
+- Tried:
+  - `30.43`
+  - `32.0`
+  - `34.0`
+  - `36.0`
+- Main read-back:
+  - base controller in this sweep:
+    - `27` target calls
+    - `43` draft calls
+    - `88.37%` acceptance
+  - `30.43`:
+    - `31` target calls
+    - `41` draft calls
+    - `82.93%` acceptance
+  - `32.0+`:
+    - `36` target calls
+    - `35` draft calls
+    - `82.86%` acceptance
+- Interpretation:
+  - inflating continuation price after full-accept does reduce draft work
+  - but it does so mainly by forcing substantially more target verifies
+  - that is the same structural failure mode we already saw from the
+    `after_full_accept_margin_ms` guardrail
+
+### Near-base sweep
+
+- Artifact:
+  - `outputs/analysis/after_full_accept_draft_append_ms_near_base_sweep_20260323/after_full_accept_draft_append_ms_near_base_sweep_20260323_041441_467474.json`
+- Tried:
+  - `28.0`
+  - `28.5`
+  - `29.0`
+  - `29.5`
+- Main read-back:
+  - `28.0`:
+    - kept the same call counts as the base controller
+    - but still ran slower in the paired sweep
+  - `28.5+`:
+    - again moved to `31` target calls and `41` draft calls
+    - and stayed worse than the base controller
+- Important measurement caveat:
+  - these multi-variant sweeps had badly inflated absolute wall-clock numbers
+    compared with the cleaner 3-way shared-process compare runner
+  - so the absolute seconds in these artifacts should not replace the maintained
+    benchmark baseline
+  - the directional conclusion is still useful because every tested value moved in
+    the wrong direction or stayed neutral-to-worse
+
+### Decision
+
+- Do not promote `proposal_cost_model_after_full_accept_draft_append_ms` into a
+  maintained config.
+- Treat scalar after-full-accept continuation inflation as another negative result.
+- Better next-step framing:
+  - do not keep pushing on scalar after-full-accept penalties
+  - instead look for a more selective controller feature that only suppresses truly
+    low-value continuation cases

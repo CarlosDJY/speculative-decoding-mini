@@ -3118,3 +3118,127 @@
   - keep `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv42_schedule3_quality_0_5_20260323.yaml`
     as the main speculative baseline
   - keep this as a negative result for future controller design reference
+
+## 2026-03-23: `after_full_accept_draft_append_ms` also failed as a scalar fix
+
+- Explored a softer variant of the same idea:
+  - instead of a hard guardrail, increase only the modeled draft continuation cost
+    for rounds whose previous state is `after_full_accept`
+- This path was attractive because the runtime reprobe still says:
+  - one extra draft single-token continuation is expensive
+  - and many live controller decisions are effectively `1 vs 2` right after a
+    fully accepted round
+- The relevant controller knob already existed in code:
+  - `proposal_cost_model_after_full_accept_draft_append_ms`
+
+### Wide sweep
+
+- Artifact:
+  - `outputs/analysis/after_full_accept_draft_append_ms_sweep_20260323/after_full_accept_draft_append_ms_sweep_20260323_035959_325429.json`
+- Values tried:
+  - `30.43`
+  - `32.0`
+  - `34.0`
+  - `36.0`
+- Structural read-back:
+  - maintained base controller in this sweep:
+    - `27` target calls
+    - `43` draft calls
+    - `88.37%` acceptance
+  - `30.43`:
+    - `31` target calls
+    - `41` draft calls
+    - `82.93%` acceptance
+  - `32.0`, `34.0`, `36.0`:
+    - all kept pushing the controller toward much more frequent verification
+    - the extreme points reached `36` target calls and only `35` draft calls
+- Main interpretation:
+  - the controller does respond to this pricing change
+  - but it responds in the wrong way for end-to-end latency
+  - saved draft continuation is outweighed by the extra target verify frequency
+
+### Near-base sweep
+
+- Artifact:
+  - `outputs/analysis/after_full_accept_draft_append_ms_near_base_sweep_20260323/after_full_accept_draft_append_ms_near_base_sweep_20260323_041441_467474.json`
+- Values tried:
+  - `28.0`
+  - `28.5`
+  - `29.0`
+  - `29.5`
+- Read-back:
+  - `28.0` left the base controller's call counts unchanged
+    - `27` target calls
+    - `43` draft calls
+    - but still did not improve paired wall-clock
+  - `28.5+` again pushed the controller toward
+    - `31` target calls
+    - `41` draft calls
+    - `82.93%` acceptance
+- So even the gentle, near-base inflation region did not reveal a clean sweet spot.
+
+### Measurement caveat
+
+- These two sweeps used many speculative variants in a single shared-model run.
+- Their absolute wall-clock numbers inflated badly relative to the cleaner
+  3-scenario compare runner.
+- Therefore:
+  - do not compare their raw seconds directly against the maintained
+    `heuristic vs controller vs target-only` benchmark artifacts
+  - do use them for directional conclusions inside each sweep
+- The directional result is still stable enough to matter:
+  - every tested `after_full_accept_draft_append_ms` point was neutral-to-worse
+  - and the worse points all shared the same structural symptom:
+    more target verifies, lower acceptance, no compensating runtime win
+
+### Conclusion
+
+- `proposal_cost_model_after_full_accept_draft_append_ms` is not a good scalar
+  controller fix for this SmolLM2 HF-native path.
+- This closes out another version of the same broad idea:
+  - “make after-full-accept continuation more expensive everywhere”
+- The next controller-side direction should be more selective than a scalar state
+  penalty, for example:
+  - richer gap-conditioned continuation valuation
+  - or a learned decision rule that only suppresses the truly low-value
+    continuation cases
+
+## 2026-03-23: `after_full_accept_draft_append_ms` also did not show a clean win
+
+- I tried a softer variant of the same idea:
+  - instead of a hard guardrail, give the round controller a higher
+    after-full-accept continuation price by adding an experimental
+    `proposal_cost_model_after_full_accept_draft_append_ms`
+- Motivation:
+  - keep the controller fully in expected-cost mode
+  - reduce continuation only when the extra draft work is not worth it
+  - avoid the abrupt target-call spike seen with the hard margin guardrail
+- Coarse shared-process interleaved sweep artifact:
+  - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_sweep_summary.json`
+- Coarse sweep read-back:
+  - maintained baseline controller:
+    - `~2.6244 s`
+    - `27` target calls
+    - `43` draft calls
+  - `after_full_accept_draft_append_ms = 29.5`:
+    - `~2.9110 s`
+    - `31` target calls
+    - `41` draft calls
+  - `30.5`, `32.0`, `35.0` were all clearly worse, with either much slower wall-clock
+    or a strong rise in target calls
+- Interpretation from the coarse sweep:
+  - raising the after-full-accept continuation price again tends to push the
+    controller into more target verifies
+  - and that target-side penalty dominates the saved draft continuation work
+- I also ran a narrower sweep close to baseline:
+  - artifact:
+    - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_narrow_sweep_summary.json`
+- Important caveat:
+  - that narrow sweep suffered severe runtime distortion, with target-only and
+    speculative wall times jumping to implausibly high values
+  - so I do not trust it as an optimization signal
+- Decision:
+  - do not keep this feature in the working tree
+  - do not promote any config using this knob
+  - treat this as another negative or inconclusive result in the broader
+    “after_full_accept-specific continuation suppression” family
