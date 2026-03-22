@@ -597,6 +597,95 @@ def test_round_level_cost_model_controller_can_stop_when_future_acceptance_prior
     )
 
 
+def test_round_level_cost_model_controller_can_discount_future_prior_with_observed_quality_signal(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(8):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="start",
+            step_index=2,
+        )
+    for _ in range(2):
+        builder.add_example(
+            gap=0.0,
+            accepted=False,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="start",
+            step_index=1,
+        )
+    calibration_path = tmp_path / "acceptance_quality.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    common_kwargs = dict(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_draft_append_ms=0.1,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    without_quality_signal = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_observed_quality_weight=0.0,
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    )._select_round_level_cost_model_plan(
+        observed_proposal_logit_gaps=[0.0],
+        proposal_length_cap=2,
+        remaining_generation_budget=4,
+        previous_round_state_label="start",
+    )
+    with_quality_signal = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_observed_quality_weight=2.0,
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    )._select_round_level_cost_model_plan(
+        observed_proposal_logit_gaps=[0.0],
+        proposal_length_cap=2,
+        remaining_generation_budget=4,
+        previous_round_state_label="start",
+    )
+
+    assert without_quality_signal.selected_total_length == 2
+    assert with_quality_signal.selected_total_length == 1
+    assert with_quality_signal.quality_adjustment < 0.0
+
+
 def test_round_trace_records_round_state_transitions_for_next_round() -> None:
     draft, target = _build_batched_count_models()
     decode_config = DecodeConfig(

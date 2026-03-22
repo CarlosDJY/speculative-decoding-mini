@@ -5,7 +5,7 @@ import json
 import statistics
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +95,9 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "proposal_cost_model_gap_logit_scale": (
             config.decode.proposal_cost_model_gap_logit_scale
         ),
+        "proposal_cost_model_observed_quality_weight": (
+            config.decode.proposal_cost_model_observed_quality_weight
+        ),
         "proposal_cost_model_margin_ms": config.decode.proposal_cost_model_margin_ms,
         "round_single_step_after_correction": (
             config.decode.round_single_step_after_correction
@@ -154,6 +157,9 @@ def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict
         "proposal_cost_model_gap_logit_scale": (
             decode_config.proposal_cost_model_gap_logit_scale
         ),
+        "proposal_cost_model_observed_quality_weight": (
+            decode_config.proposal_cost_model_observed_quality_weight
+        ),
         "proposal_cost_model_margin_ms": decode_config.proposal_cost_model_margin_ms,
     }
 
@@ -162,7 +168,7 @@ def benchmark_transformers_config(
     config: TransformersRunConfig,
     *,
     warmup_runs: int = 1,
-    repeat_runs: int = 3,
+    repeat_runs: int = 5,
     output_dir: str | Path = "outputs/benchmarks",
 ) -> tuple[dict, Path]:
     if repeat_runs <= 0:
@@ -258,16 +264,14 @@ def benchmark_transformers_config(
             "correctness": asdict(report.correctness),
             "target_only_runs": [asdict(run) for run in target_only.runs],
             "speculative_runs": [asdict(run) for run in speculative.runs],
-            "target_only_stats": {
-                "wall_time_std_sec": target_only.wall_time_std_sec,
-                "tokens_per_sec_std": target_only.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            },
-            "speculative_stats": {
-                "wall_time_std_sec": speculative.wall_time_std_sec,
-                "tokens_per_sec_std": speculative.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            },
+            "target_only_stats": _build_benchmark_stats_payload(
+                target_only.runs,
+                model_load_sec=model_load_sec,
+            ),
+            "speculative_stats": _build_benchmark_stats_payload(
+                speculative.runs,
+                model_load_sec=model_load_sec,
+            ),
             "measurement_cycles": interleaved.cycle_orders,
         }
     finally:
@@ -622,7 +626,7 @@ def benchmark_transformers_proposal_policy_compare_configs(
     round_controller_config: TransformersRunConfig,
     *,
     warmup_runs: int = 1,
-    repeat_runs: int = 3,
+    repeat_runs: int = 5,
     output_dir: str | Path = "outputs/benchmarks",
 ) -> tuple[dict, Path]:
     if repeat_runs <= 0:
@@ -703,11 +707,10 @@ def benchmark_transformers_proposal_policy_compare_configs(
             speculative_runs_by_variant[variant_name] = [
                 asdict(run) for run in scenario.runs
             ]
-            speculative_stats_by_variant[variant_name] = {
-                "wall_time_std_sec": scenario.wall_time_std_sec,
-                "tokens_per_sec_std": scenario.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            }
+            speculative_stats_by_variant[variant_name] = _build_benchmark_stats_payload(
+                scenario.runs,
+                model_load_sec=model_load_sec,
+            )
             comparison_by_variant[variant_name] = asdict(
                 _build_comparison_against_target_only(
                     target_only=target_only.summary,
@@ -760,11 +763,10 @@ def benchmark_transformers_proposal_policy_compare_configs(
             },
             "target_only": asdict(target_only.summary),
             "target_only_runs": [asdict(run) for run in target_only.runs],
-            "target_only_stats": {
-                "wall_time_std_sec": target_only.wall_time_std_sec,
-                "tokens_per_sec_std": target_only.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            },
+            "target_only_stats": _build_benchmark_stats_payload(
+                target_only.runs,
+                model_load_sec=model_load_sec,
+            ),
             "speculative_by_variant": speculative_by_variant,
             "speculative_runs_by_variant": speculative_runs_by_variant,
             "speculative_stats_by_variant": speculative_stats_by_variant,
@@ -773,6 +775,8 @@ def benchmark_transformers_proposal_policy_compare_configs(
             "round_controller_vs_heuristic": _build_round_controller_effect_vs_heuristic(
                 heuristic=heuristic,
                 round_controller=round_controller,
+                heuristic_runs=interleaved.scenarios["speculative_heuristic"].runs,
+                round_controller_runs=interleaved.scenarios["speculative_round_controller"].runs,
             ),
             "measurement_cycles": interleaved.cycle_orders,
         }
@@ -794,7 +798,7 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
     future_token_value_ms_values: list[float],
     verify_cost_schedules_ms_by_proposal_length: list[list[float]],
     warmup_runs: int = 1,
-    repeat_runs: int = 3,
+    repeat_runs: int = 5,
     output_dir: str | Path = "outputs/analysis/proposal_policy_joint_search",
 ) -> tuple[dict, Path]:
     if repeat_runs <= 0:
@@ -923,6 +927,8 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
             effect_vs_heuristic = _build_round_controller_effect_vs_heuristic(
                 heuristic=heuristic.summary,
                 round_controller=scenario.summary,
+                heuristic_runs=heuristic.runs,
+                round_controller_runs=scenario.runs,
             )
             joint_variants[spec.name] = {
                 "future_token_value_ms": spec.future_token_value_ms,
@@ -935,11 +941,10 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
                 ),
                 "summary": asdict(scenario.summary),
                 "runs": [asdict(run) for run in scenario.runs],
-                "stats": {
-                    "wall_time_std_sec": scenario.wall_time_std_sec,
-                    "tokens_per_sec_std": scenario.tokens_per_sec_std,
-                    "model_load_sec": model_load_sec,
-                },
+                "stats": _build_benchmark_stats_payload(
+                    scenario.runs,
+                    model_load_sec=model_load_sec,
+                ),
                 "comparison_vs_target_only": asdict(comparison_vs_target_only),
                 "correctness": asdict(correctness),
                 "effect_vs_heuristic": effect_vs_heuristic,
@@ -1022,18 +1027,16 @@ def benchmark_transformers_proposal_policy_joint_search_configs(
             ),
             "target_only": asdict(target_only.summary),
             "target_only_runs": [asdict(run) for run in target_only.runs],
-            "target_only_stats": {
-                "wall_time_std_sec": target_only.wall_time_std_sec,
-                "tokens_per_sec_std": target_only.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            },
+            "target_only_stats": _build_benchmark_stats_payload(
+                target_only.runs,
+                model_load_sec=model_load_sec,
+            ),
             "heuristic": asdict(heuristic.summary),
             "heuristic_runs": [asdict(run) for run in heuristic.runs],
-            "heuristic_stats": {
-                "wall_time_std_sec": heuristic.wall_time_std_sec,
-                "tokens_per_sec_std": heuristic.tokens_per_sec_std,
-                "model_load_sec": model_load_sec,
-            },
+            "heuristic_stats": _build_benchmark_stats_payload(
+                heuristic.runs,
+                model_load_sec=model_load_sec,
+            ),
             "heuristic_vs_target_only": asdict(
                 _build_comparison_against_target_only(
                     target_only=target_only.summary,
@@ -2729,8 +2732,10 @@ def _build_round_controller_effect_vs_heuristic(
     *,
     heuristic: BenchmarkRunResult,
     round_controller: BenchmarkRunResult,
-) -> dict[str, float | int | None]:
-    return {
+    heuristic_runs: Sequence[BenchmarkRunResult] | None = None,
+    round_controller_runs: Sequence[BenchmarkRunResult] | None = None,
+) -> dict[str, float | int | None | list[float]]:
+    payload: dict[str, float | int | None | list[float]] = {
         "wall_time_sec_saved_by_round_controller": round(
             heuristic.wall_time_sec - round_controller.wall_time_sec,
             6,
@@ -2758,6 +2763,15 @@ def _build_round_controller_effect_vs_heuristic(
             )
         ),
     }
+    if heuristic_runs is not None and round_controller_runs is not None:
+        payload.update(
+            _build_paired_cycle_wall_time_delta_payload(
+                baseline_runs=heuristic_runs,
+                variant_runs=round_controller_runs,
+                delta_label="paired_cycle_wall_time_delta_sec_round_controller_minus_heuristic",
+            )
+        )
+    return payload
 
 
 def _format_positive_float_slug(value: float) -> str:
@@ -2874,6 +2888,19 @@ def _mean(values) -> float:
     return float(statistics.mean(data))
 
 
+def _median(values) -> float:
+    data = list(values)
+    return float(statistics.median(data))
+
+
+def _mad(values) -> float:
+    data = list(values)
+    if not data:
+        return 0.0
+    median = _median(data)
+    return float(statistics.median(abs(value - median) for value in data))
+
+
 def _rounded_mean(values) -> int:
     return int(round(_mean(values)))
 
@@ -2890,6 +2917,63 @@ def _std(values) -> float:
     if len(data) <= 1:
         return 0.0
     return float(statistics.stdev(data))
+
+
+def _build_benchmark_stats_payload(
+    runs: Sequence[BenchmarkRunResult],
+    *,
+    model_load_sec: float,
+) -> dict[str, float | int]:
+    if not runs:
+        raise ValueError("Expected at least one benchmark run to build stats.")
+    wall_times = [run.wall_time_sec for run in runs]
+    tokens_per_sec = [run.tokens_per_sec for run in runs]
+    generated_tokens = [run.generated_tokens for run in runs]
+    total_wall_time_sec = sum(wall_times)
+    total_generated_tokens = sum(generated_tokens)
+    aggregate_tokens_per_sec = (
+        total_generated_tokens / total_wall_time_sec if total_wall_time_sec > 0 else 0.0
+    )
+    return {
+        "run_count": len(runs),
+        "wall_time_mean_sec": _mean(wall_times),
+        "wall_time_median_sec": _median(wall_times),
+        "wall_time_mad_sec": _mad(wall_times),
+        "wall_time_std_sec": _std(wall_times),
+        "wall_time_min_sec": min(wall_times),
+        "wall_time_max_sec": max(wall_times),
+        "tokens_per_sec_mean": _mean(tokens_per_sec),
+        "tokens_per_sec_median": _median(tokens_per_sec),
+        "tokens_per_sec_mad": _mad(tokens_per_sec),
+        "tokens_per_sec_std": _std(tokens_per_sec),
+        "tokens_per_sec_min": min(tokens_per_sec),
+        "tokens_per_sec_max": max(tokens_per_sec),
+        "aggregate_tokens_per_sec": aggregate_tokens_per_sec,
+        "model_load_sec": model_load_sec,
+    }
+
+
+def _build_paired_cycle_wall_time_delta_payload(
+    *,
+    baseline_runs: Sequence[BenchmarkRunResult],
+    variant_runs: Sequence[BenchmarkRunResult],
+    delta_label: str,
+) -> dict[str, float | list[float]]:
+    if len(baseline_runs) != len(variant_runs):
+        raise ValueError("Paired-cycle comparisons require equal run counts.")
+    if not baseline_runs:
+        raise ValueError("Paired-cycle comparisons require at least one run.")
+    deltas = [
+        round(variant_run.wall_time_sec - baseline_run.wall_time_sec, 6)
+        for baseline_run, variant_run in zip(baseline_runs, variant_runs, strict=True)
+    ]
+    return {
+        delta_label: deltas,
+        f"{delta_label}_mean": round(_mean(deltas), 6),
+        f"{delta_label}_median": round(_median(deltas), 6),
+        f"{delta_label}_mad": round(_mad(deltas), 6),
+        f"{delta_label}_std": round(_std(deltas), 6),
+    }
 
 
 def _optional_difference(left: float | None, right: float | None) -> float | None:

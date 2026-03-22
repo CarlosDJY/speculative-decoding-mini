@@ -193,6 +193,7 @@ def test_load_transformers_run_config_reads_proposal_cost_model_controls(
                 "  proposal_cost_model_future_token_value_ms: 50.9",
                 "  proposal_cost_model_gap_logit_midpoint: 1.25",
                 "  proposal_cost_model_gap_logit_scale: 1.5",
+                "  proposal_cost_model_observed_quality_weight: 0.75",
                 "  proposal_cost_model_margin_ms: 2.0",
                 "  max_new_tokens: 64",
                 "sampling:",
@@ -210,6 +211,7 @@ def test_load_transformers_run_config_reads_proposal_cost_model_controls(
     assert config.decode.proposal_cost_model_future_token_value_ms == 50.9
     assert config.decode.proposal_cost_model_gap_logit_midpoint == 1.25
     assert config.decode.proposal_cost_model_gap_logit_scale == 1.5
+    assert config.decode.proposal_cost_model_observed_quality_weight == 0.75
     assert config.decode.proposal_cost_model_margin_ms == 2.0
 
 
@@ -494,6 +496,11 @@ def test_decode_config_rejects_invalid_cost_model_parameters() -> None:
         DecodeConfig(gamma=2, proposal_cost_model_future_token_value_ms=0.0)
     with pytest.raises(ValueError, match="proposal_cost_model_gap_logit_scale"):
         DecodeConfig(gamma=2, proposal_cost_model_gap_logit_scale=0.0)
+    with pytest.raises(
+        ValueError,
+        match="proposal_cost_model_observed_quality_weight",
+    ):
+        DecodeConfig(gamma=2, proposal_cost_model_observed_quality_weight=-0.1)
     with pytest.raises(ValueError, match="proposal_cost_model_margin_ms"):
         DecodeConfig(gamma=2, proposal_cost_model_margin_ms=-0.1)
 

@@ -2783,3 +2783,28 @@
   - but on the current maintained stack, jointly retuning these two scalar cost
     axes is still not enough to beat the heuristic baseline robustly
   - target-call reduction still does not guarantee wall-clock improvement
+
+## 2026-03-22 Proposal-Policy Quality-Signal Addendum
+
+- Added a new controller knob:
+  - `proposal_cost_model_observed_quality_weight`
+- New controller behavior:
+  - compare observed round-local accept-prob estimates against context priors
+  - use the residual to shift future-step prior acceptance estimates
+- Also upgraded proposal-policy benchmark stats with:
+  - `run_count`
+  - wall-time median / MAD / min / max
+  - tokens-per-second median / MAD / min / max
+  - aggregate throughput
+  - paired-cycle wall-time deltas
+- High-repeat artifact on tuned `fv40` line:
+  - `outputs/analysis/quality_signal_compare/quality_signal_weight_sweep_20260322_225339.json`
+- High-repeat artifact on more aggressive `fv45` line:
+  - `outputs/analysis/quality_signal_compare/quality_signal_weight_sweep_fv45_20260322_225813.json`
+- Main read-back:
+  - on both `fv40` and `fv45`, the tested quality-signal weights did not beat the
+    heuristic baseline
+  - the best tested point remained the no-quality-signal controller within each
+    local sweep
+  - therefore the current residual-bias form of the quality signal should be
+    kept as an experimental capability, not promoted as the new mainline setting

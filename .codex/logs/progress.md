@@ -721,3 +721,62 @@
 - Consider the next controller iteration as:
   - better quality / acceptance modeling
   - not just more scalar retuning
+
+## Session: 2026-03-22 Proposal-Policy Quality-Signal And Benchmark-Stats Follow-Up
+
+### Actions taken
+- Added a new round-controller quality-signal knob:
+  - `proposal_cost_model_observed_quality_weight`
+- Implemented round-local quality residual logic:
+  - compare observed accept-prob estimates against context priors
+  - use the residual to adjust future-step acceptance priors
+- Added trace fields for the new signal:
+  - proposal-step quality adjustment
+  - round-trace quality adjustments
+- Strengthened benchmark statistics for proposal-policy experiments:
+  - `run_count`
+  - wall-time median / MAD / min / max
+  - tokens-per-second median / MAD / min / max
+  - aggregate throughput
+  - paired-cycle wall-time deltas for heuristic vs controller
+- Raised default `repeat_runs` for proposal-policy compare and joint-search from:
+  - `3`
+  - to:
+    - `5`
+- Added / updated unit tests for:
+  - config loading and validation of the new quality-signal knob
+  - toy controller behavior under observed-quality adjustment
+  - benchmark payload regression for richer stats
+- Validated:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests/test_acceptance.py tests/test_config_loader.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+    - pass
+
+### Main artifacts
+- `outputs/analysis/quality_signal_compare/quality_signal_weight_sweep_20260322_225339.json`
+- `outputs/analysis/quality_signal_compare/quality_signal_weight_sweep_fv45_20260322_225813.json`
+- `.codex/research/proposal_policy_quality_signal_followup_20260322.md`
+
+### Outcome
+- The repo now has a maintained hook for injecting a direct round-local quality
+  residual into the controller, but the first real-model results were negative.
+- On the tuned `fv40` controller line with `repeat_runs = 7`:
+  - `quality_weight = 0.0` remained the best of the tested points
+  - `quality_weight = 1.0` did not help
+  - `quality_weight = 2.0` was clearly worse
+- On a more aggressive `fv45` controller line with `repeat_runs = 7`:
+  - the quality signal still did not beat heuristic
+  - and also did not improve over the no-quality-signal controller point
+- The statistics side did improve materially:
+  - compare payloads now expose median / MAD style read-backs
+  - paired-cycle wall-time deltas are now available directly in the payload
+
+### Updated next-step framing
+- Keep the richer benchmark statistics and higher repeat counts as the new
+  default way to evaluate small policy changes.
+- Do not promote the current observed-quality residual as a new mainline config.
+- If continuing on quality modeling, prefer:
+  - richer round state
+  - streak-aware calibration contexts
+  - or a more expressive expected-cost controller

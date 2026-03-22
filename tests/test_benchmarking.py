@@ -318,6 +318,7 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
             proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
             proposal_cost_model_gap_logit_midpoint=1.25,
             proposal_cost_model_gap_logit_scale=1.5,
+            proposal_cost_model_observed_quality_weight=0.75,
             proposal_cost_model_margin_ms=2.0,
             round_single_step_after_low_accept_rounds=2,
             round_single_step_low_accept_max_accepted_tokens=1,
@@ -342,6 +343,7 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
     )
     assert payload["proposal_cost_model_gap_logit_midpoint"] == 1.25
     assert payload["proposal_cost_model_gap_logit_scale"] == 1.5
+    assert payload["proposal_cost_model_observed_quality_weight"] == 0.75
     assert payload["proposal_cost_model_margin_ms"] == 2.0
     assert payload["round_single_step_after_low_accept_rounds"] == 2
     assert payload["round_single_step_low_accept_max_accepted_tokens"] == 1
@@ -948,6 +950,14 @@ def test_benchmark_transformers_proposal_policy_compare_configs_builds_payload(
         ]
         == 2
     )
+    assert payload["target_only_stats"]["run_count"] == 1
+    assert "wall_time_median_sec" in payload["target_only_stats"]
+    assert (
+        payload["round_controller_vs_heuristic"][
+            "paired_cycle_wall_time_delta_sec_round_controller_minus_heuristic_mean"
+        ]
+        == -0.1
+    )
     assert output_path == tmp_path / "benchmark_proposal_policy_compare.json"
 
 
@@ -1142,6 +1152,8 @@ def test_benchmark_transformers_proposal_policy_joint_search_configs_builds_payl
         ]
         == 0.04
     )
+    assert payload["heuristic_stats"]["run_count"] == 1
+    assert "wall_time_median_sec" in payload["heuristic_stats"]
     assert payload["ranked_variants_by_wall_time_sec"][0]["rank_by_wall_time_sec"] == 1
     assert output_path == tmp_path / "benchmark_proposal_policy_joint_search.json"
 

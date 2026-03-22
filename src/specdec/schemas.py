@@ -14,6 +14,7 @@ class ProposalStep:
     cost_model_selected_total_length: int | None = None
     cost_model_best_score_ms: float | None = None
     cost_model_stop_score_ms: float | None = None
+    cost_model_quality_adjustment: float | None = None
     cost_model_acceptance_context_key: str | None = None
 
 
@@ -39,6 +40,9 @@ class RoundTrace:
         default_factory=list
     )
     draft_token_cost_model_stop_scores_ms: list[float | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_quality_adjustments: list[float | None] = field(
         default_factory=list
     )
     draft_token_cost_model_acceptance_context_keys: list[str | None] = field(

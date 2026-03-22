@@ -391,7 +391,7 @@ def benchmark_gamma_sweep_config(
         typer.Option(help="Gamma values to compare in one shared-process sweep."),
     ],
     warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
-    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 5,
     output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
         "outputs/benchmarks"
     ),
@@ -467,7 +467,7 @@ def benchmark_logit_gap_compare_config(
         ),
     ] = None,
     warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
-    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 5,
     output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
         "outputs/benchmarks"
     ),
@@ -559,7 +559,7 @@ def benchmark_logit_gap_compare_config(
 def benchmark_round_gating_compare_config(
     config: Annotated[Path, typer.Option(help="YAML config file to benchmark.")],
     warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
-    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 5,
     output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
         "outputs/benchmarks"
     ),
@@ -652,7 +652,7 @@ def benchmark_proposal_policy_compare_config(
         Path, typer.Option(help="Round-controller YAML config file.")
     ],
     warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
-    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 5,
     output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
         "outputs/benchmarks"
     ),
@@ -732,6 +732,27 @@ def benchmark_proposal_policy_compare_config(
     effect_table.add_row(
         "Acceptance Delta Controller vs Heuristic",
         "N/A" if acceptance_delta is None else f"{acceptance_delta:.6f}",
+    )
+    paired_mean = effect.get(
+        "paired_cycle_wall_time_delta_sec_round_controller_minus_heuristic_mean"
+    )
+    paired_median = effect.get(
+        "paired_cycle_wall_time_delta_sec_round_controller_minus_heuristic_median"
+    )
+    paired_mad = effect.get(
+        "paired_cycle_wall_time_delta_sec_round_controller_minus_heuristic_mad"
+    )
+    effect_table.add_row(
+        "Paired Cycle Δ Mean (s)",
+        "N/A" if paired_mean is None else f"{paired_mean:.6f}",
+    )
+    effect_table.add_row(
+        "Paired Cycle Δ Median (s)",
+        "N/A" if paired_median is None else f"{paired_median:.6f}",
+    )
+    effect_table.add_row(
+        "Paired Cycle Δ MAD (s)",
+        "N/A" if paired_mad is None else f"{paired_mad:.6f}",
     )
 
     console.print(table)

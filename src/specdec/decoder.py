@@ -32,6 +32,7 @@ class _RoundCostModelPlan:
     stop_score_ms: float
     score_improvement_ms: float
     selected_accept_probability: float
+    quality_adjustment: float
     acceptance_context_key: str | None
 
 
@@ -549,6 +550,7 @@ class SpeculativeDecoder:
             cost_model_selected_total_length: int | None = None
             cost_model_best_score_ms: float | None = None
             cost_model_stop_score_ms: float | None = None
+            cost_model_quality_adjustment: float | None = None
             cost_model_acceptance_context_key: str | None = None
             if self._uses_deterministic_greedy_verify():
                 if self._should_compute_greedy_proposal_logit_gap(
@@ -596,6 +598,10 @@ class SpeculativeDecoder:
                     round_plan.stop_score_ms,
                     6,
                 )
+                cost_model_quality_adjustment = round(
+                    round_plan.quality_adjustment,
+                    6,
+                )
                 expected_continue_value_ms = round(
                     round_plan.score_improvement_ms,
                     6,
@@ -626,6 +632,7 @@ class SpeculativeDecoder:
                     cost_model_selected_total_length=cost_model_selected_total_length,
                     cost_model_best_score_ms=cost_model_best_score_ms,
                     cost_model_stop_score_ms=cost_model_stop_score_ms,
+                    cost_model_quality_adjustment=cost_model_quality_adjustment,
                     cost_model_acceptance_context_key=cost_model_acceptance_context_key,
                 )
             )
@@ -769,6 +776,9 @@ class SpeculativeDecoder:
             ],
             draft_token_cost_model_stop_scores_ms=[
                 step.cost_model_stop_score_ms for step in proposal_steps
+            ],
+            draft_token_cost_model_quality_adjustments=[
+                step.cost_model_quality_adjustment for step in proposal_steps
             ],
             draft_token_cost_model_acceptance_context_keys=[
                 step.cost_model_acceptance_context_key for step in proposal_steps
@@ -926,21 +936,62 @@ class SpeculativeDecoder:
         *,
         previous_round_state_label: str,
         step_index: int,
+        quality_adjustment: float = 0.0,
     ) -> tuple[float, str | None]:
         if self._acceptance_calibration_model is None:
             raise RuntimeError(
                 "Round-level cost-model controller requires a loaded acceptance calibration."
             )
+        future_prior = self._acceptance_calibration_model.prior_accept_probability(
+            layer_variant_label=self._draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+            step_index=step_index,
+        )
+        adjusted_future_prior = min(1.0, max(0.0, future_prior + quality_adjustment))
         return (
-            self._acceptance_calibration_model.prior_accept_probability(
-                layer_variant_label=self._draft_layer_variant_label,
-                previous_round_state_label=previous_round_state_label,
-                step_index=step_index,
-            ),
+            adjusted_future_prior,
             self._resolve_acceptance_context_key(
                 previous_round_state_label=previous_round_state_label,
             ),
         )
+
+    def _resolve_round_level_quality_adjustment(
+        self,
+        *,
+        observed_accept_probabilities: Sequence[float],
+        previous_round_state_label: str,
+    ) -> float:
+        quality_weight = self.decode_config.proposal_cost_model_observed_quality_weight
+        if quality_weight <= 0.0:
+            return 0.0
+        if self._acceptance_calibration_model is None:
+            raise RuntimeError(
+                "Round-level cost-model controller requires a loaded acceptance calibration."
+            )
+        if not observed_accept_probabilities:
+            return 0.0
+        weighted_residual_total = 0.0
+        total_weight = 0.0
+        for step_index, observed_accept_probability in enumerate(
+            observed_accept_probabilities,
+            start=1,
+        ):
+            prior_accept_probability = (
+                self._acceptance_calibration_model.prior_accept_probability(
+                    layer_variant_label=self._draft_layer_variant_label,
+                    previous_round_state_label=previous_round_state_label,
+                    step_index=step_index,
+                )
+            )
+            step_weight = float(step_index)
+            weighted_residual_total += (
+                step_weight
+                * (observed_accept_probability - prior_accept_probability)
+            )
+            total_weight += step_weight
+        if total_weight <= 0.0:
+            return 0.0
+        return quality_weight * (weighted_residual_total / total_weight)
 
     @profiled("decoder.round_level_cost_model_plan")
     def _select_round_level_cost_model_plan(
@@ -971,6 +1022,10 @@ class SpeculativeDecoder:
                 )
             )
             observed_accept_probabilities.append(estimated_accept_probability)
+        quality_adjustment = self._resolve_round_level_quality_adjustment(
+            observed_accept_probabilities=observed_accept_probabilities,
+            previous_round_state_label=previous_round_state_label,
+        )
         candidate_scores: list[tuple[int, float]] = []
         for total_length in range(observed_count, proposal_length_cap + 1):
             accept_probabilities = list(observed_accept_probabilities)
@@ -979,6 +1034,7 @@ class SpeculativeDecoder:
                     self._estimate_round_level_future_accept_probability(
                         previous_round_state_label=previous_round_state_label,
                         step_index=future_step_index,
+                        quality_adjustment=quality_adjustment,
                     )
                 )
                 accept_probabilities.append(future_accept_probability)
@@ -1011,6 +1067,7 @@ class SpeculativeDecoder:
             stop_score_ms=stop_score_ms,
             score_improvement_ms=(best_score_ms - stop_score_ms),
             selected_accept_probability=observed_accept_probabilities[-1],
+            quality_adjustment=quality_adjustment,
             acceptance_context_key=acceptance_context_key,
         )
 

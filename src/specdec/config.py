@@ -42,6 +42,7 @@ class DecodeConfig:
     proposal_cost_model_acceptance_calibration_path: str | None = None
     proposal_cost_model_gap_logit_midpoint: float = 1.0
     proposal_cost_model_gap_logit_scale: float = 2.0
+    proposal_cost_model_observed_quality_weight: float = 0.0
     proposal_cost_model_margin_ms: float = 0.0
     round_single_step_after_correction: bool = False
     round_single_step_logit_gap_threshold: float | None = None
@@ -169,6 +170,8 @@ class DecodeConfig:
             )
         if self.proposal_cost_model_gap_logit_scale <= 0.0:
             raise ValueError("proposal_cost_model_gap_logit_scale must be > 0.")
+        if self.proposal_cost_model_observed_quality_weight < 0.0:
+            raise ValueError("proposal_cost_model_observed_quality_weight must be >= 0.")
         if self.proposal_cost_model_margin_ms < 0.0:
             raise ValueError("proposal_cost_model_margin_ms must be >= 0.")
         if self.round_single_step_logit_gap_threshold is not None and (
@@ -363,6 +366,9 @@ def _load_decode_config(data: dict) -> DecodeConfig:
         ),
         proposal_cost_model_gap_logit_scale=float(
             raw.get("proposal_cost_model_gap_logit_scale", 2.0)
+        ),
+        proposal_cost_model_observed_quality_weight=float(
+            raw.get("proposal_cost_model_observed_quality_weight", 0.0)
         ),
         proposal_cost_model_margin_ms=float(raw.get("proposal_cost_model_margin_ms", 0.0)),
         round_single_step_after_correction=bool(
