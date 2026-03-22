@@ -624,3 +624,30 @@
     - `future_token_value_ms`
     - verify-cost schedule
     - draft runtime shaping knobs
+
+## Session: 2026-03-22 Proposal-Policy Retrospective Documentation
+
+### Actions taken
+- Wrote a new standalone retrospective document that continues from the earlier
+  2026-03-22 runtime and system follow-up notes.
+- Focused the new document on the proposal-policy stage:
+  - why heuristic tuning started to plateau
+  - how the calibrated round-controller was introduced
+  - which real bugs blocked it
+  - how the future-step prior fallback bug was diagnosed and fixed
+  - how the shared-process compare runner changed the evaluation methodology
+  - how the `future_token_value_ms` retune changed the current best point
+
+### New document
+- `.codex/research/development_retrospective_20260322_proposal_policy_followup.md`
+
+### Outcome
+- The retrospective chain now covers the project through the current
+  proposal-policy/controller stage, not just through the earlier runtime deep-dive
+  stage.
+- A future reader can now follow the project in order from:
+  - project bootstrap
+  - correctness recovery
+  - runtime deep dive
+  - system-level follow-up
+  - proposal-policy/controller evolution
