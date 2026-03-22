@@ -402,6 +402,95 @@ def test_greedy_proposal_logit_gap_skips_final_proposal_step_when_it_cannot_chan
     assert call_counter["count"] == 0
 
 
+def test_cost_model_proposal_controller_can_continue_when_expected_value_is_high() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=100.0,
+        proposal_cost_model_gap_logit_midpoint=0.0,
+        proposal_cost_model_gap_logit_scale=1.0,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert any(
+        decision is True
+        for trace in result.round_traces
+        for decision in trace.draft_token_cost_model_continue_decisions
+    )
+    assert any(len(trace.draft_token_ids) >= 2 for trace in result.round_traces)
+
+
+def test_cost_model_proposal_controller_can_stop_early_when_expected_value_is_low() -> None:
+    draft, target = _build_models()
+    baseline_decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    cost_model_decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_draft_append_ms=100.0,
+        proposal_cost_model_future_token_value_ms=1.0,
+        proposal_cost_model_gap_logit_midpoint=0.0,
+        proposal_cost_model_gap_logit_scale=1.0,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    baseline_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=baseline_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    cost_model_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=cost_model_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=cost_model_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert cost_model_result.generated_token_ids == baseline_ids
+    assert all(len(trace.draft_token_ids) == 1 for trace in cost_model_result.round_traces)
+    assert any(
+        decision is False
+        for trace in cost_model_result.round_traces
+        for decision in trace.draft_token_cost_model_continue_decisions
+    )
+    assert cost_model_result.metrics.draft_model_calls < baseline_result.metrics.draft_model_calls
+
+
 def test_round_single_step_logit_gap_gating_preserves_correctness_and_marks_traces() -> None:
     draft, target = _build_models()
     decode_config = DecodeConfig(
@@ -577,6 +666,27 @@ def test_proposal_logit_gap_threshold_requires_greedy_sampling() -> None:
     sampling_config = SamplingConfig(strategy="multinomial")
 
     with pytest.raises(ValueError, match="greedy sampling"):
+        SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_proposal_cost_model_controller_requires_greedy_sampling() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_draft_append_ms=27.4,
+        proposal_cost_model_future_token_value_ms=50.9,
+        max_new_tokens=4,
+    )
+    sampling_config = SamplingConfig(strategy="multinomial")
+
+    with pytest.raises(ValueError, match="proposal_cost_model_controller"):
         SpeculativeDecoder(
             draft,
             target,

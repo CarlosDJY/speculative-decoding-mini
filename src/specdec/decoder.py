@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -37,6 +38,14 @@ class SpeculativeDecoder:
         ):
             raise ValueError(
                 "decode.proposal_logit_gap_threshold currently supports only greedy sampling."
+            )
+        if (
+            self._uses_cost_model_proposal_controller()
+            and self.sampling_config.strategy != "greedy"
+        ):
+            raise ValueError(
+                "decode.proposal_cost_model_controller currently supports only greedy "
+                "sampling."
             )
         if (
             self.decode_config.round_single_step_logit_gap_threshold is not None
@@ -456,9 +465,13 @@ class SpeculativeDecoder:
         )
         logits_history = [proposal_session.current_logits]
         compute_greedy_probability = collect_traces
+        cumulative_survival_probability = 1.0
         for step_index in range(proposal_length):
             is_last_proposal_token = step_index == proposal_length - 1
             proposal_logit_gap: float | None = None
+            estimated_accept_probability: float | None = None
+            expected_continue_value_ms: float | None = None
+            continued_by_cost_model: bool | None = None
             if self._uses_deterministic_greedy_verify():
                 if self._should_compute_greedy_proposal_logit_gap(
                     step_index=step_index,
@@ -484,11 +497,24 @@ class SpeculativeDecoder:
                 )
                 token_id = self.sampler.sample_token(distribution)
                 token_probability = float(distribution[token_id].item())
+            if self._uses_cost_model_proposal_controller() and proposal_logit_gap is not None:
+                (
+                    continued_by_cost_model,
+                    estimated_accept_probability,
+                    expected_continue_value_ms,
+                ) = self._should_continue_cost_model_proposal(
+                    proposal_logit_gap=proposal_logit_gap,
+                    cumulative_survival_probability=cumulative_survival_probability,
+                )
             metrics.record_drafted_tokens(1)
             steps.append(
                 ProposalStep(
                     token_id=token_id,
                     token_probability=token_probability,
+                    proposal_logit_gap=proposal_logit_gap,
+                    estimated_accept_probability=estimated_accept_probability,
+                    expected_continue_value_ms=expected_continue_value_ms,
+                    continued_by_cost_model=continued_by_cost_model,
                 )
             )
             if distributions is not None:
@@ -496,9 +522,12 @@ class SpeculativeDecoder:
             if (
                 self._is_eos(token_id)
                 or is_last_proposal_token
+                or continued_by_cost_model is False
                 or self._should_stop_greedy_proposal_early(proposal_logit_gap=proposal_logit_gap)
             ):
                 break
+            if estimated_accept_probability is not None:
+                cumulative_survival_probability *= estimated_accept_probability
             with forward_breakdown_scope("draft.proposal_append_token"):
                 logits_after_append = proposal_session.append_token(token_id)
             metrics.record_draft_call()
@@ -606,6 +635,16 @@ class SpeculativeDecoder:
             round_index=round_index,
             draft_token_ids=[step.token_id for step in proposal_steps],
             draft_token_probabilities=[step.token_probability for step in proposal_steps],
+            draft_token_logit_gaps=[step.proposal_logit_gap for step in proposal_steps],
+            draft_token_estimated_accept_probabilities=[
+                step.estimated_accept_probability for step in proposal_steps
+            ],
+            draft_token_expected_continue_values_ms=[
+                step.expected_continue_value_ms for step in proposal_steps
+            ],
+            draft_token_cost_model_continue_decisions=[
+                step.continued_by_cost_model for step in proposal_steps
+            ],
             round_mode=round_mode,
             gating_reason=gating_reason,
         )
@@ -618,6 +657,9 @@ class SpeculativeDecoder:
 
     def _uses_deterministic_greedy_verify(self) -> bool:
         return self.sampling_config.strategy == "greedy"
+
+    def _uses_cost_model_proposal_controller(self) -> bool:
+        return bool(self.decode_config.proposal_cost_model_controller)
 
     def _greedy_token_id_from_logits(self, logits: torch.Tensor) -> int:
         return int(torch.argmax(logits).item())
@@ -654,8 +696,55 @@ class SpeculativeDecoder:
         log_normalizer = torch.logsumexp(vector, dim=0)
         return float(torch.exp(token_logit - log_normalizer).item())
 
+    @profiled("decoder.cost_model_accept_probability")
+    def _estimate_cost_model_accept_probability_from_logit_gap(
+        self,
+        *,
+        proposal_logit_gap: float,
+    ) -> float:
+        midpoint = self.decode_config.proposal_cost_model_gap_logit_midpoint
+        scale = self.decode_config.proposal_cost_model_gap_logit_scale
+        normalized_gap = (proposal_logit_gap - midpoint) / scale
+        if normalized_gap >= 0.0:
+            exponent = math.exp(-normalized_gap)
+            probability = 1.0 / (1.0 + exponent)
+        else:
+            exponent = math.exp(normalized_gap)
+            probability = exponent / (1.0 + exponent)
+        return min(1.0, max(0.0, probability))
+
+    @profiled("decoder.cost_model_proposal_decision")
+    def _should_continue_cost_model_proposal(
+        self,
+        *,
+        proposal_logit_gap: float,
+        cumulative_survival_probability: float,
+    ) -> tuple[bool, float, float]:
+        estimated_accept_probability = self._estimate_cost_model_accept_probability_from_logit_gap(
+            proposal_logit_gap=proposal_logit_gap,
+        )
+        draft_append_ms = self.decode_config.proposal_cost_model_draft_append_ms
+        future_token_value_ms = (
+            self.decode_config.proposal_cost_model_future_token_value_ms
+        )
+        if draft_append_ms is None or future_token_value_ms is None:
+            raise RuntimeError(
+                "Cost-model proposal controller is enabled without the required cost inputs."
+            )
+        expected_continue_value_ms = (
+            cumulative_survival_probability
+            * estimated_accept_probability
+            * future_token_value_ms
+        ) - draft_append_ms
+        should_continue = (
+            expected_continue_value_ms >= self.decode_config.proposal_cost_model_margin_ms
+        )
+        return should_continue, estimated_accept_probability, expected_continue_value_ms
+
     def _should_stop_greedy_proposal_early(self, *, proposal_logit_gap: float | None) -> bool:
         if not self._uses_deterministic_greedy_verify():
+            return False
+        if self._uses_cost_model_proposal_controller():
             return False
         threshold = self.decode_config.proposal_logit_gap_threshold
         if threshold is None:
@@ -672,7 +761,10 @@ class SpeculativeDecoder:
     ) -> bool:
         if not self._uses_deterministic_greedy_verify():
             return False
-        if self.decode_config.proposal_logit_gap_threshold is None:
+        if (
+            self.decode_config.proposal_logit_gap_threshold is None
+            and not self._uses_cost_model_proposal_controller()
+        ):
             return False
         if is_last_proposal_token:
             return False

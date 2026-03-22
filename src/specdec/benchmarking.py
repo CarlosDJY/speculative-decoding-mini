@@ -60,6 +60,20 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "adaptive_gamma_max": config.decode.adaptive_gamma_max,
         "proposal_logit_gap_threshold": config.decode.proposal_logit_gap_threshold,
         "proposal_logit_gap_start_step": config.decode.proposal_logit_gap_start_step,
+        "proposal_cost_model_controller": config.decode.proposal_cost_model_controller,
+        "proposal_cost_model_draft_append_ms": (
+            config.decode.proposal_cost_model_draft_append_ms
+        ),
+        "proposal_cost_model_future_token_value_ms": (
+            config.decode.proposal_cost_model_future_token_value_ms
+        ),
+        "proposal_cost_model_gap_logit_midpoint": (
+            config.decode.proposal_cost_model_gap_logit_midpoint
+        ),
+        "proposal_cost_model_gap_logit_scale": (
+            config.decode.proposal_cost_model_gap_logit_scale
+        ),
+        "proposal_cost_model_margin_ms": config.decode.proposal_cost_model_margin_ms,
         "round_single_step_after_correction": (
             config.decode.round_single_step_after_correction
         ),

@@ -43,6 +43,16 @@ decode:
   # proposal_logit_gap_start_step to delay this check until a later proposal depth.
   # proposal_logit_gap_threshold: null
   # proposal_logit_gap_start_step: 2
+  # Optional alternative to the fixed logit-gap threshold:
+  # a simple cost-model controller that treats gamma as an upper bound and decides
+  # per proposal step whether one more speculative token is worth the extra draft
+  # append. Keep proposal_logit_gap_threshold: null when enabling this path.
+  # proposal_cost_model_controller: true
+  # proposal_cost_model_draft_append_ms: 27.4
+  # proposal_cost_model_future_token_value_ms: 50.9
+  # proposal_cost_model_gap_logit_midpoint: 1.0
+  # proposal_cost_model_gap_logit_scale: 2.0
+  # proposal_cost_model_margin_ms: 0.0
   # Optional round-level conservative fallback:
   # round_single_step_after_correction: true
   # Optional stricter cooldown:

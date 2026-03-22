@@ -289,8 +289,12 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
         target_model=HFModelConfig(model_name="target"),
         decode=DecodeConfig(
             gamma=2,
-            proposal_logit_gap_threshold=1.0,
-            proposal_logit_gap_start_step=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_gap_logit_midpoint=1.25,
+            proposal_cost_model_gap_logit_scale=1.5,
+            proposal_cost_model_margin_ms=2.0,
             round_single_step_after_low_accept_rounds=2,
             round_single_step_low_accept_max_accepted_tokens=1,
             max_new_tokens=16,
@@ -303,8 +307,12 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
 
     payload = _shared_generation_config_payload(config)
 
-    assert payload["proposal_logit_gap_threshold"] == 1.0
-    assert payload["proposal_logit_gap_start_step"] == 2
+    assert payload["proposal_cost_model_controller"] is True
+    assert payload["proposal_cost_model_draft_append_ms"] == 27.4
+    assert payload["proposal_cost_model_future_token_value_ms"] == 50.9
+    assert payload["proposal_cost_model_gap_logit_midpoint"] == 1.25
+    assert payload["proposal_cost_model_gap_logit_scale"] == 1.5
+    assert payload["proposal_cost_model_margin_ms"] == 2.0
     assert payload["round_single_step_after_low_accept_rounds"] == 2
     assert payload["round_single_step_low_accept_max_accepted_tokens"] == 1
     assert payload["target_verify_mode"] == "cached_batched"

@@ -470,3 +470,50 @@
 - Cropped drafts only become less bad when `gamma` collapses toward `1`, which is
   consistent with the interpretation that low-quality draft lookahead no longer pays
   for itself.
+
+## Session: 2026-03-22 Cost-Model Proposal Controller And Layer/Gamma Joint Search
+
+### Actions taken
+- Added a new proposal-level cost-model controller to the maintained decoder path.
+- Extended config loading, validation, trace payloads, and benchmark metadata to
+  carry the new controller settings.
+- Added focused unit tests for:
+  - config conflicts
+  - greedy-only guardrails
+  - high-value continue behavior
+  - low-value early-stop behavior
+- Ran a shared-process real-model compare across:
+  - current heuristic baseline
+  - several cost-model parameter points
+- Ran a small joint search across:
+  - `base`
+  - `layers_12`
+  - `layers_8`
+  - with:
+    - `gamma = 1`
+    - `gamma = 2` heuristic / cost-model
+    - `gamma = 3` heuristic / cost-model
+
+### Main artifacts
+- `outputs/analysis/controller_compare/controller_compare_20260322_194951_499359.json`
+- `outputs/analysis/controller_compare/controller_compare_high_repeat_20260322_195621_119424.json`
+- `outputs/analysis/layer_gamma_controller_search/layer_gamma_controller_search_20260322_195438_580984.json`
+- `.codex/research/cost_model_controller_and_joint_search_20260322.md`
+
+### Outcome
+- The new cost-model controller is now a real maintained-path feature rather than a
+  note in research docs.
+- On the maintained `base` draft path, it improved over the current
+  `proposal_logit_gap_threshold = 1.0` heuristic.
+- Under a higher-repeat compare, the best tested controller point still remained
+  slightly slower than `target-only`, but it closed the gap materially.
+- The joint search also made one important failure mode explicit:
+  - when draft layers are cropped aggressively, a controller that only sees runtime
+    cost becomes too willing to speculate
+  - acceptance collapse then eats the whole gain back
+
+### Updated next-step framing
+- Continue on the data-driven controller line.
+- Do not treat lower draft runtime as sufficient evidence to speculate more.
+- The next controller revision should model draft quality degradation more directly,
+  not just draft append cost.

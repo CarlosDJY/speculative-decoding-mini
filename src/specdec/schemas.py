@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 class ProposalStep:
     token_id: int
     token_probability: float
+    proposal_logit_gap: float | None = None
+    estimated_accept_probability: float | None = None
+    expected_continue_value_ms: float | None = None
+    continued_by_cost_model: bool | None = None
 
 
 @dataclass
@@ -14,6 +18,16 @@ class RoundTrace:
     round_index: int
     draft_token_ids: list[int]
     draft_token_probabilities: list[float]
+    draft_token_logit_gaps: list[float | None] = field(default_factory=list)
+    draft_token_estimated_accept_probabilities: list[float | None] = field(
+        default_factory=list
+    )
+    draft_token_expected_continue_values_ms: list[float | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_continue_decisions: list[bool | None] = field(
+        default_factory=list
+    )
     round_mode: str = "speculative"
     gating_reason: str | None = None
     acceptance_probabilities: list[float] = field(default_factory=list)

@@ -2416,6 +2416,81 @@
 - This strongly supports pivoting back to route 1:
   - reduce draft single-token call count
 
+## 2026-03-22 Cost-Model Proposal Controller And Joint Search
+
+- Added a new greedy-only proposal controller on the maintained decoder path:
+  - `proposal_cost_model_controller`
+  - `proposal_cost_model_draft_append_ms`
+  - `proposal_cost_model_future_token_value_ms`
+  - `proposal_cost_model_gap_logit_midpoint`
+  - `proposal_cost_model_gap_logit_scale`
+  - `proposal_cost_model_margin_ms`
+- Current controller design:
+  - keeps `gamma` as an upper bound
+  - decides inside `_propose(...)` whether one more speculative step is worth the
+    extra draft append
+  - reuses the existing `top1 - top2` logit-gap signal
+  - leaves target verify / correction semantics untouched
+- Added proposal-level trace fields so later analysis can inspect:
+  - observed gap
+  - estimated acceptance probability
+  - expected continue value
+  - continue / stop decision
+- Validation:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests/test_config_loader.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+    - pass
+- Shared-process controller compare artifact:
+  - `outputs/analysis/controller_compare/controller_compare_20260322_194951_499359.json`
+- High-repeat base-path confirmation artifact:
+  - `outputs/analysis/controller_compare/controller_compare_high_repeat_20260322_195621_119424.json`
+- Joint search artifact:
+  - `outputs/analysis/layer_gamma_controller_search/layer_gamma_controller_search_20260322_195438_580984.json`
+
+### Base-path read-back
+
+- On the maintained `base` draft path, the simple cost-model controller is now
+  clearly better than the current heuristic baseline:
+  - heuristic (`gamma=2`, `proposal_logit_gap_threshold=1.0`)
+    - high-repeat wall: `~1.651 s`
+    - target calls: `29`
+    - draft calls: `41`
+  - cost model (`gamma=2`, midpoint `0.5`, scale `1.0`)
+    - high-repeat wall: `~1.608 s`
+    - target calls: `27`
+    - draft calls: `42`
+- But it still does not yet reliably beat `target-only`:
+  - target-only high-repeat wall:
+    - `~1.583 s`
+
+### Joint-search read-back
+
+- On `base`, cost-model control improves both:
+  - `gamma=2`
+  - `gamma=3`
+- On cropped drafts (`layers_12`, `layers_8`), the same controller becomes
+  net-negative:
+  - the lower draft append cost encourages more speculation
+  - but acceptance has already collapsed too far
+  - target calls stay almost unchanged
+  - total wall-clock worsens
+
+### Updated interpretation
+
+- A data-driven proposal controller is the right direction:
+  - it already beats the current fixed-threshold heuristic on the maintained base path
+- But the present model is still incomplete:
+  - it sees draft runtime changes
+  - it does not yet model draft quality degradation strongly enough
+- Therefore the next useful step is not more threshold sweeping, but better
+  calibration of:
+  - `gap -> acceptance`
+  - potentially conditioned on:
+    - layer variant
+    - round state
+    - or a richer quality proxy
+
 ## 2026-03-22 Interleaved Threshold Sweep After Thin/Generic Probe
 
 - After concluding that thin-path headroom is negligible, we returned to route 1 and

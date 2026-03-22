@@ -32,6 +32,12 @@ class DecodeConfig:
     adaptive_gamma_max: int | None = None
     proposal_logit_gap_threshold: float | None = None
     proposal_logit_gap_start_step: int = 1
+    proposal_cost_model_controller: bool = False
+    proposal_cost_model_draft_append_ms: float | None = None
+    proposal_cost_model_future_token_value_ms: float | None = None
+    proposal_cost_model_gap_logit_midpoint: float = 1.0
+    proposal_cost_model_gap_logit_scale: float = 2.0
+    proposal_cost_model_margin_ms: float = 0.0
     round_single_step_after_correction: bool = False
     round_single_step_logit_gap_threshold: float | None = None
     round_single_step_after_zero_accept_rounds: int | None = None
@@ -74,6 +80,46 @@ class DecodeConfig:
             raise ValueError("proposal_logit_gap_threshold must be > 0 when provided.")
         if self.proposal_logit_gap_start_step <= 0:
             raise ValueError("proposal_logit_gap_start_step must be > 0.")
+        if (
+            self.proposal_cost_model_controller
+            and self.proposal_logit_gap_threshold is not None
+        ):
+            raise ValueError(
+                "proposal_cost_model_controller cannot be combined with "
+                "proposal_logit_gap_threshold."
+            )
+        if (
+            self.proposal_cost_model_controller
+            and self.proposal_cost_model_draft_append_ms is None
+        ):
+            raise ValueError(
+                "proposal_cost_model_draft_append_ms must be provided when "
+                "proposal_cost_model_controller is enabled."
+            )
+        if (
+            self.proposal_cost_model_controller
+            and self.proposal_cost_model_future_token_value_ms is None
+        ):
+            raise ValueError(
+                "proposal_cost_model_future_token_value_ms must be provided when "
+                "proposal_cost_model_controller is enabled."
+            )
+        if (
+            self.proposal_cost_model_draft_append_ms is not None
+            and self.proposal_cost_model_draft_append_ms <= 0.0
+        ):
+            raise ValueError("proposal_cost_model_draft_append_ms must be > 0 when provided.")
+        if (
+            self.proposal_cost_model_future_token_value_ms is not None
+            and self.proposal_cost_model_future_token_value_ms <= 0.0
+        ):
+            raise ValueError(
+                "proposal_cost_model_future_token_value_ms must be > 0 when provided."
+            )
+        if self.proposal_cost_model_gap_logit_scale <= 0.0:
+            raise ValueError("proposal_cost_model_gap_logit_scale must be > 0.")
+        if self.proposal_cost_model_margin_ms < 0.0:
+            raise ValueError("proposal_cost_model_margin_ms must be >= 0.")
         if self.round_single_step_logit_gap_threshold is not None and (
             self.round_single_step_logit_gap_threshold <= 0.0
         ):
@@ -236,6 +282,24 @@ def _load_decode_config(data: dict) -> DecodeConfig:
             key="proposal_logit_gap_threshold",
         ),
         proposal_logit_gap_start_step=int(raw.get("proposal_logit_gap_start_step", 1)),
+        proposal_cost_model_controller=bool(
+            raw.get("proposal_cost_model_controller", False)
+        ),
+        proposal_cost_model_draft_append_ms=_load_optional_float(
+            raw,
+            key="proposal_cost_model_draft_append_ms",
+        ),
+        proposal_cost_model_future_token_value_ms=_load_optional_float(
+            raw,
+            key="proposal_cost_model_future_token_value_ms",
+        ),
+        proposal_cost_model_gap_logit_midpoint=float(
+            raw.get("proposal_cost_model_gap_logit_midpoint", 1.0)
+        ),
+        proposal_cost_model_gap_logit_scale=float(
+            raw.get("proposal_cost_model_gap_logit_scale", 2.0)
+        ),
+        proposal_cost_model_margin_ms=float(raw.get("proposal_cost_model_margin_ms", 0.0)),
         round_single_step_after_correction=bool(
             raw.get("round_single_step_after_correction", False)
         ),
