@@ -1418,3 +1418,66 @@
   - nested correctness answers: “how does it compare against each kernel?”
 - This does not fix the speculative mismatch itself, but it removes an important
   source of ambiguity before deeper runtime or correctness work continues.
+
+## 2026-03-23: dual-correctness follow-up and live-drift deep dive
+
+### Actions taken
+
+- Re-ran the real-model prompt-set compare after landing dual-reference
+  correctness reporting.
+- Produced a new artifact with both:
+  - `exact_full_forward`
+  - `incremental_cached`
+  correctness summaries.
+- Ran a direct target-only `exact` vs `incremental` prompt-by-prompt comparison
+  on the same 10 prompts.
+- Deepened the cleanest live-drift case (`prompt_9`) by wrapping
+  `_prepare_target_cached_batched_round(...)` and comparing:
+  - live cached-batched verify
+  - fresh recomputation from the same prefix
+- Tried two repair spikes:
+  - fork-first verification session on rewindable cached-batched greedy target
+  - refresh target session from prefix before verify
+
+### Key artifacts
+
+- dual-correctness compare:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_dual_correctness/benchmark_proposal_policy_prompt_set_compare_20260323_093811_651432.json`
+
+### Main conclusions
+
+- The proposal-policy wall-clock ranking stayed stable:
+  - `gain_vs_stop`
+  - `runtime_aligned`
+  - `heuristic`
+- The new dual correctness report clarified that:
+  - all three speculative variants still match `exact_full_forward` on only
+    `6 / 10` prompts
+  - but they match `incremental_cached` on only `3 / 10` or `4 / 10` prompts
+- `prompt_9` remains the cleanest live-drift target because:
+  - target-only `exact` and `incremental` agree there
+  - speculative mismatches both
+- The `prompt_9` deep-dive showed:
+  - the first live/fresh divergence appears exactly at round `12`
+  - earlier rounds remain aligned
+  - this points to a late cache-state corruption event, not a prompt-prefix bug
+- The fork-first verification-session spike did not help and was reverted.
+- The refresh-from-prefix experiment is promising but incomplete:
+  - it repaired `prompt_6` and `prompt_9`
+  - it did not repair `prompt_3` or `prompt_10`
+
+### Validation
+
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_decoder_greedy.py -q`
+  - `43 passed`
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m ruff check src/specdec tests`
+  - passed
+
+### Outcome
+
+- No repository code change was kept from the repair spikes in this pass.
+- The durable output of this iteration is a sharper diagnosis:
+  - the mismatch set should now be split into:
+    - target-only reference divergence
+    - live cached-state corruption
+    - fresh cached-batched verify mismatch

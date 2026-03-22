@@ -3349,3 +3349,122 @@
   - this change does not repair the maintained greedy speculative path itself
   - it improves diagnostic quality so the remaining target drift / cached-verify
     bugs can be analyzed without semantic ambiguity
+
+## 2026-03-23 Dual-Correctness Real-Model Follow-Up
+
+- Re-ran the real-model three-way prompt-set compare after landing dual-reference
+  correctness reporting.
+- New artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_dual_correctness/benchmark_proposal_policy_prompt_set_compare_20260323_093811_651432.json`
+- Aggregate wall-clock ranking remained stable:
+  - `gain_vs_stop`
+  - `runtime_aligned`
+  - `heuristic`
+- Aggregate times on this run:
+  - target-only:
+    - `1.713223 s`
+  - heuristic:
+    - `1.772592 s`
+  - gain-vs-stop:
+    - `1.536774 s`
+  - runtime-aligned:
+    - `1.624983 s`
+- New correctness read-back:
+  - against `exact_full_forward`
+    - heuristic:
+      - `6 / 10`
+    - gain-vs-stop:
+      - `6 / 10`
+    - runtime-aligned:
+      - `6 / 10`
+  - against `incremental_cached`
+    - heuristic:
+      - `4 / 10`
+    - gain-vs-stop:
+      - `3 / 10`
+    - runtime-aligned:
+      - `3 / 10`
+- This confirms the benchmark split was worth doing:
+  - the exact-baseline mismatch set remains the old core set
+  - but the incremental-cached reference disagrees with speculative even more often
+
+## 2026-03-23 Target-Only Exact-vs-Incremental Prompt Split
+
+- Direct target-only comparison on the same 10-prompt file showed:
+  - `exact_full_forward` and `incremental_cached` match on:
+    - `prompt_5`
+    - `prompt_8`
+    - `prompt_9`
+  - they differ on:
+    - `prompt_1`
+    - `prompt_2`
+    - `prompt_3`
+    - `prompt_4`
+    - `prompt_6`
+    - `prompt_7`
+    - `prompt_10`
+- Practical interpretation:
+  - `prompt_9` remains the cleanest live speculative drift case because the two
+    target-only references agree there
+  - `prompt_1`, `prompt_2`, `prompt_4`, `prompt_7` are not good primary bug-fix
+    targets for the speculative path because target-only reference ambiguity is
+    already present before speculative decoding enters the picture
+
+## 2026-03-23 Live Drift Deep-Dive on `prompt_9`
+
+- Added a one-off live-vs-fresh prepare probe around
+  `SpeculativeDecoder._prepare_target_cached_batched_round(...)`.
+- Key result:
+  - the first live/fresh divergence occurs exactly on mismatch round `12`
+  - before that round, all earlier cached-batched verify calls matched fresh
+    recomputation from the same session prefix
+- Observed round state at first divergence:
+  - session prefix length:
+    - `31`
+  - verification prefix length:
+    - `32`
+  - deferred target token:
+    - `20931`
+  - proposed ids:
+    - `[198, 29]`
+  - live argmaxes:
+    - `[198, 29, 1413]`
+  - fresh argmaxes from the same prefix:
+    - `[198, 29, 37140]`
+- Important interpretation:
+  - this is not gradual drift visible from round `0`
+  - the live cache remains aligned until a specific later round, then diverges
+    while the logical prefix and current next-token argmax are still consistent
+  - the corruption is therefore in maintained cached state, not in the logical
+    prefix bookkeeping
+
+## 2026-03-23 Negative Experiments on Target Drift Repair
+
+- Tried a code-path spike that forced cached-batched greedy verify to use a forked
+  verification session instead of mutating the live rewindable target session.
+- Result:
+  - no improvement on real-model spot checks for:
+    - `prompt_3`
+    - `prompt_6`
+    - `prompt_9`
+    - `prompt_10`
+- Decision:
+  - reverted this spike
+  - do not keep the extra maintenance surface in the mainline
+
+- Tried a one-off runtime experiment that refreshed the target session from
+  `prefix_token_ids` before each cached-batched verify call.
+- Result on the four key prompts:
+  - `prompt_6`
+    - repaired against `exact_full_forward`
+  - `prompt_9`
+    - repaired against both references
+  - `prompt_3`
+    - did not repair
+  - `prompt_10`
+    - did not repair
+- Interpretation:
+  - there is real evidence that some live-drift cases can be repaired by
+    rebuilding target cache state from prefix
+  - but this is not a universal fix for the full mismatch set
+  - so the next fix should be more selective than “refresh every round”
