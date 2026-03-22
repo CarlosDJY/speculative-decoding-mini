@@ -3242,3 +3242,39 @@
   - do not promote any config using this knob
   - treat this as another negative or inconclusive result in the broader
     “after_full_accept-specific continuation suppression” family
+## 2026-03-23 Prompt-Set Proposal-Policy Compare Addendum
+
+- Added a new shared-process interleaved prompt-set compare runner:
+  - `benchmark_transformers_proposal_policy_prompt_set_compare_configs(...)`
+- Added a matching CLI command:
+  - `benchmark-proposal-policy-prompt-set-compare-config`
+- New real-model artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323/benchmark_proposal_policy_prompt_set_compare_20260323_081004_437876.json`
+- Aggregate prompt-set result on the maintained SmolLM2 path:
+  - target-only:
+    - `2.114285 s`
+  - heuristic:
+    - `2.240310 s`
+  - gain-vs-stop:
+    - `1.886922 s`
+  - runtime-aligned:
+    - `1.999802 s`
+- Ranking:
+  - `gain_vs_stop` beat `runtime_aligned`, and both beat the heuristic baseline
+- Prompt-level winner counts:
+  - `gain_vs_stop`:
+    - `8 / 10`
+  - `runtime_aligned`:
+    - `2 / 10`
+- Structural interpretation:
+  - on this stack, the best wall-clock policy is still the one that suppresses
+    draft continuation most effectively, even if it accepts slightly more target
+    verify frequency
+- Important correctness caveat surfaced by the broader compare:
+  - all speculative variants matched target-only on only `6 / 10` prompts
+  - the same four prompts mismatched across all variants
+- Working conclusion:
+  - the new prompt-set runner is a better benchmark than the earlier single-prompt
+    compare
+  - but the current broad wall-clock win should not be treated as final until the
+    prompt-set correctness gap is understood
