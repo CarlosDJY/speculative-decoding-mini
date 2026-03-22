@@ -238,6 +238,77 @@
 - Extended profiling from whole wrapper calls down into:
   - `prepare`
   - `cache_position`
+
+## Session: 2026-03-23 Learned Round Controller First End-To-End Pass
+
+### Actions taken
+- Added a new round-level controller mode:
+  - `proposal_cost_model_round_selection_mode = learned_binary`
+- Added learned-controller artifact support:
+  - runtime loading
+  - offline fitting
+  - JSON save/load
+- Added a new training/data-collection path:
+  - `fit_transformers_learned_round_controller_config(...)`
+  - CLI command:
+    - `fit-learned-round-controller-config`
+- Added a reusable prompt bank:
+  - `.codex/prompts/learned_round_controller_train_prompts_20260323.txt`
+- Added richer trace fields for controller introspection:
+  - `draft_token_cost_model_continue_probabilities`
+
+### Issues encountered
+- Real greedy traces can contain `inf` logit gaps.
+- Feeding raw `inf` gaps into learned features caused a subtle failure:
+  - zero-weight linear features can still produce `nan` through `0 * inf`
+  - controller probabilities then silently collapsed to bad values
+- The fix was to sanitize learned-controller gap inputs before feature construction:
+  - `nan -> 0.0`
+  - `inf / -inf -> finite clamps`
+
+### Verification
+- `python -m pytest -q`
+  - passed with `153 passed`
+- `python -m ruff check src/specdec tests`
+  - passed
+
+### Real-model training result
+- Trained both:
+  - `linear`
+  - `mlp`
+- Training prompt bank size:
+  - `10`
+- Collected learned examples:
+  - `288`
+- Selected model:
+  - `mlp`
+- Selected artifact:
+  - `outputs/analysis/learned_round_controller_20260323/learned_round_controller_artifact_20260323_050959_342154.json`
+
+### Real-model benchmark result
+- Compare artifact:
+  - `outputs/analysis/learned_round_controller_20260323/benchmark_proposal_policy_compare_20260323_051027_674633.json`
+- Learned controller vs heuristic on the maintained SmolLM2 prompt:
+  - wall time:
+    - `1.7902 s -> 1.7478 s`
+  - tokens/s:
+    - `35.75 -> 36.63`
+  - target calls:
+    - `29 -> 33`
+  - draft calls:
+    - `41 -> 37`
+- Interpretation:
+  - the learned controller slightly improved wall-clock over the heuristic baseline
+  - but it did so mainly by reducing draft continuation, not by reducing target verify
+  - it still did not beat target-only
+
+### Outcome
+- The data-driven round-level controller route is now real, test-covered, and benchmarked.
+- A small neural-network controller is feasible on this codebase.
+- The next iteration should focus on:
+  - richer features
+  - better expected-total-cost targets
+  - multi-prompt compare
   - `forward`
   - `materialize_logits`
   - `commit`

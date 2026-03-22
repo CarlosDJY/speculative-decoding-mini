@@ -8,6 +8,11 @@ from specdec.adapters.toy import BigramModelAdapter, BigramModelSession
 from specdec.autoregressive import generate_autoregressive
 from specdec.config import DecodeConfig, SamplingConfig
 from specdec.decoder import SpeculativeDecoder
+from specdec.learned_controller import (
+    LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
+    LEARNED_ROUND_CONTROLLER_FEATURE_NAMES,
+    LearnedRoundControllerArtifact,
+)
 
 
 def test_speculative_greedy_matches_target_only_greedy() -> None:
@@ -1464,6 +1469,126 @@ def test_adaptive_gamma_all_accepted_reduces_target_rounds() -> None:
     assert adaptive_result.metrics.target_model_calls < fixed_result.metrics.target_model_calls
 
 
+def test_learned_round_level_controller_can_continue_with_high_artifact_confidence(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    calibration_path = _write_minimal_round_acceptance_calibration(
+        tmp_path,
+        layer_label=draft.model_name,
+    )
+    learned_artifact_path = _write_constant_learned_round_controller_artifact(
+        tmp_path,
+        name="continue",
+        bias=10.0,
+    )
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_round_selection_mode="learned_binary",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        proposal_cost_model_learned_controller_path=str(learned_artifact_path),
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert any(len(trace.draft_token_ids) == 2 for trace in result.round_traces)
+    assert any(
+        decision is True
+        for trace in result.round_traces
+        for decision in trace.draft_token_cost_model_continue_decisions
+    )
+    assert all(
+        probability is None or probability > 0.99
+        for trace in result.round_traces
+        for probability in trace.draft_token_cost_model_continue_probabilities
+    )
+    assert any(
+        mode == "learned_binary"
+        for trace in result.round_traces
+        for mode in trace.draft_token_cost_model_round_selection_modes
+        if mode is not None
+    )
+
+
+def test_learned_round_level_controller_can_stop_with_low_artifact_confidence(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    calibration_path = _write_minimal_round_acceptance_calibration(
+        tmp_path,
+        layer_label=draft.model_name,
+    )
+    learned_artifact_path = _write_constant_learned_round_controller_artifact(
+        tmp_path,
+        name="stop",
+        bias=-10.0,
+    )
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_round_selection_mode="learned_binary",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        proposal_cost_model_learned_controller_path=str(learned_artifact_path),
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert all(len(trace.draft_token_ids) == 1 for trace in result.round_traces)
+    assert any(
+        decision is False
+        for trace in result.round_traces
+        for decision in trace.draft_token_cost_model_continue_decisions
+    )
+    assert all(
+        probability is None or probability < 0.01
+        for trace in result.round_traces
+        for probability in trace.draft_token_cost_model_continue_probabilities
+    )
+
+
 def _build_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
     vocabulary = ["A", "B", "C", "<eos>"]
     target = BigramModelAdapter.from_probabilities(
@@ -1877,3 +2002,57 @@ def _build_long_identical_batched_count_models() -> tuple[
         name="draft-long-identical-batched-count",
     )
     return draft, target
+
+
+def _write_minimal_round_acceptance_calibration(tmp_path, *, layer_label: str):
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(4):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=layer_label,
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=layer_label,
+            previous_round_state_label="start",
+            step_index=2,
+        )
+    calibration_path = tmp_path / f"acceptance_{layer_label}.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return calibration_path
+
+
+def _write_constant_learned_round_controller_artifact(tmp_path, *, name: str, bias: float):
+    artifact = LearnedRoundControllerArtifact(
+        artifact_type=LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
+        model_type="linear",
+        feature_names=list(LEARNED_ROUND_CONTROLLER_FEATURE_NAMES),
+        feature_means=[0.0 for _ in LEARNED_ROUND_CONTROLLER_FEATURE_NAMES],
+        feature_stds=[1.0 for _ in LEARNED_ROUND_CONTROLLER_FEATURE_NAMES],
+        threshold=0.5,
+        training_summary={
+            "positive_utility_delta_ms_mean": 1.0,
+            "negative_utility_delta_ms_mean": -1.0,
+            "threshold": 0.5,
+        },
+        weights={
+            "weight": [0.0 for _ in LEARNED_ROUND_CONTROLLER_FEATURE_NAMES],
+            "bias": bias,
+        },
+    )
+    artifact_path = tmp_path / f"learned_round_controller_{name}.json"
+    artifact.save(artifact_path)
+    return artifact_path

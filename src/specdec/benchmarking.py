@@ -21,6 +21,12 @@ from .adapters.hf import HFModelAdapter
 from .autoregressive import generate_autoregressive_result, resolve_target_only_reference_kernel
 from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
+from .learned_controller import (
+    LearnedRoundControllerModelType,
+    build_learned_round_controller_dataset_payload,
+    build_learned_round_controller_examples,
+    fit_learned_round_controller,
+)
 from .probing import probe_hf_session_forward_breakdown
 from .profiling import profiling_session
 from .schemas import (
@@ -92,6 +98,9 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "proposal_cost_model_acceptance_calibration_path": (
             config.decode.proposal_cost_model_acceptance_calibration_path
         ),
+        "proposal_cost_model_learned_controller_path": (
+            config.decode.proposal_cost_model_learned_controller_path
+        ),
         "proposal_cost_model_after_full_accept_logit_gap_threshold": (
             config.decode.proposal_cost_model_after_full_accept_logit_gap_threshold
         ),
@@ -159,6 +168,9 @@ def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict
         ),
         "proposal_cost_model_acceptance_calibration_path": (
             decode_config.proposal_cost_model_acceptance_calibration_path
+        ),
+        "proposal_cost_model_learned_controller_path": (
+            decode_config.proposal_cost_model_learned_controller_path
         ),
         "proposal_cost_model_after_full_accept_logit_gap_threshold": (
             decode_config.proposal_cost_model_after_full_accept_logit_gap_threshold
@@ -1762,6 +1774,184 @@ def calibrate_transformers_acceptance_model_config(
         filename_prefix="acceptance_calibration",
     )
     return payload, output_path
+
+
+def fit_transformers_learned_round_controller_config(
+    config: TransformersRunConfig,
+    *,
+    prompts: Sequence[str] | None = None,
+    warmup_runs: int = 1,
+    repeat_runs: int = 1,
+    model_type: LearnedRoundControllerModelType = "linear",
+    hidden_dim: int = 8,
+    epochs: int = 200,
+    learning_rate: float = 0.05,
+    validation_fraction: float = 0.25,
+    output_dir: str | Path = "outputs/analysis/learned_round_controller",
+) -> tuple[dict, Path, Path]:
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+
+    prompt_texts = [prompt.strip() for prompt in (prompts or [config.prompt]) if prompt.strip()]
+    if not prompt_texts:
+        raise ValueError("Provide at least one non-empty prompt for learned-controller fitting.")
+
+    collection_decode_config = replace(
+        config.decode,
+        proposal_logit_gap_threshold=None,
+        proposal_logit_gap_start_step=1,
+        proposal_cost_model_controller=False,
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=collection_decode_config,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+    collected_results: list[GenerationResult] = []
+    per_prompt_summary: dict[str, dict[str, object]] = {}
+
+    try:
+        for prompt_index, prompt_text in enumerate(prompt_texts, start=1):
+            prompt_ids = target.encode(prompt_text)
+            for _ in range(warmup_runs):
+                _synchronize_cuda()
+                decoder.generate(prompt_ids, collect_traces=False)
+                _synchronize_cuda()
+
+            prompt_results: list[GenerationResult] = []
+            for _ in range(repeat_runs):
+                _synchronize_cuda()
+                result = decoder.generate(
+                    prompt_ids,
+                    collect_traces=True,
+                    collect_greedy_proposal_logit_gaps=True,
+                )
+                _synchronize_cuda()
+                prompt_results.append(result)
+                collected_results.append(result)
+
+            per_prompt_summary[f"prompt_{prompt_index}"] = {
+                "prompt_preview": prompt_text[:120],
+                "prompt_length_tokens": len(prompt_ids),
+                "run_count": repeat_runs,
+                "round_count": sum(len(result.round_traces) for result in prompt_results),
+                "acceptance_rate_mean": round(
+                    _mean(result.metrics.acceptance_rate for result in prompt_results),
+                    6,
+                ),
+                "draft_model_calls_mean": _rounded_mean(
+                    result.metrics.draft_model_calls for result in prompt_results
+                ),
+                "target_model_calls_mean": _rounded_mean(
+                    result.metrics.target_model_calls for result in prompt_results
+                ),
+            }
+    finally:
+        _release_models(draft, target)
+
+    eos_token_id = target.eos_token_id
+    examples = build_learned_round_controller_examples(
+        results=collected_results,
+        decode_config=collection_decode_config,
+        eos_token_id=eos_token_id,
+    )
+    artifact = fit_learned_round_controller(
+        examples=examples,
+        model_type=model_type,
+        hidden_dim=hidden_dim,
+        seed=config.seed,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        validation_fraction=validation_fraction,
+    )
+
+    timestamp_text = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    dataset_payload = build_learned_round_controller_dataset_payload(
+        examples=examples,
+        model_type=model_type,
+    )
+    dataset_path = _build_unique_json_output_path(
+        output_dir=output_dir,
+        filename_prefix="learned_round_controller_dataset",
+        timestamp_text=timestamp_text,
+    )
+    dataset_path.write_text(
+        json.dumps(dataset_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    artifact_path = _build_unique_json_output_path(
+        output_dir=output_dir,
+        filename_prefix="learned_round_controller_artifact",
+        timestamp_text=timestamp_text,
+    )
+    artifact.save(artifact_path)
+
+    payload = {
+        "config": {
+            "runtime": config.runtime,
+            "prompt": config.prompt,
+            **_shared_generation_config_payload(config),
+            "warmup_runs": warmup_runs,
+            "repeat_runs": repeat_runs,
+            "model_type": model_type,
+            "hidden_dim": hidden_dim if model_type == "mlp" else None,
+            "epochs": epochs,
+            "learning_rate": learning_rate,
+            "validation_fraction": validation_fraction,
+            "analysis_style": "learned_round_controller_fit_from_round_traces",
+        },
+        "collection_decode_config": _shared_generation_config_payload(
+            TransformersRunConfig(
+                runtime=config.runtime,
+                draft_model=config.draft_model,
+                target_model=config.target_model,
+                decode=collection_decode_config,
+                sampling=config.sampling,
+                prompt=config.prompt,
+                seed=config.seed,
+            )
+        ),
+        "model_load_sec": round(model_load_sec, 6),
+        "prompt_count": len(prompt_texts),
+        "prompt_runs": per_prompt_summary,
+        "collection_summary": {
+            "generation_count": len(collected_results),
+            "example_count": len(examples),
+            "acceptance_rate_mean": round(
+                _mean(result.metrics.acceptance_rate for result in collected_results),
+                6,
+            ),
+            "draft_model_calls_mean": _rounded_mean(
+                result.metrics.draft_model_calls for result in collected_results
+            ),
+            "target_model_calls_mean": _rounded_mean(
+                result.metrics.target_model_calls for result in collected_results
+            ),
+            "speculative_round_count_total": sum(
+                sum(trace.round_mode == "speculative" for trace in result.round_traces)
+                for result in collected_results
+            ),
+        },
+        "training_summary": artifact.training_summary,
+        "artifact_path": str(artifact_path),
+        "dataset_path": str(dataset_path),
+    }
+    output_path = _build_unique_json_output_path(
+        output_dir=output_dir,
+        filename_prefix="learned_round_controller_fit",
+        timestamp_text=timestamp_text,
+    )
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload, output_path, artifact_path
 
 
 def profile_transformers_config(

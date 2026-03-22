@@ -12,7 +12,11 @@ TargetVerifyMode = Literal["incremental", "cached_batched"]
 HFCacheImplementation = Literal["dynamic", "static"]
 HFQuantizationMode = Literal["bitsandbytes_8bit", "bitsandbytes_4bit"]
 ProposalCostModelMode = Literal["step", "round"]
-ProposalRoundSelectionMode = Literal["best_total_score", "greedy_marginal"]
+ProposalRoundSelectionMode = Literal[
+    "best_total_score",
+    "greedy_marginal",
+    "learned_binary",
+]
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,7 @@ class DecodeConfig:
     proposal_cost_model_round_selection_mode: ProposalRoundSelectionMode = (
         "best_total_score"
     )
+    proposal_cost_model_learned_controller_path: str | None = None
     proposal_cost_model_after_full_accept_logit_gap_threshold: float | None = None
     proposal_cost_model_gap_logit_midpoint: float = 1.0
     proposal_cost_model_gap_logit_scale: float = 2.0
@@ -96,10 +101,11 @@ class DecodeConfig:
         if self.proposal_cost_model_round_selection_mode not in {
             "best_total_score",
             "greedy_marginal",
+            "learned_binary",
         }:
             raise ValueError(
                 "proposal_cost_model_round_selection_mode must be one of: "
-                "best_total_score, greedy_marginal"
+                "best_total_score, greedy_marginal, learned_binary"
             )
         if (
             self.proposal_cost_model_controller
@@ -180,6 +186,23 @@ class DecodeConfig:
         ):
             raise ValueError(
                 "proposal_cost_model_acceptance_calibration_path must not be empty when provided."
+            )
+        if (
+            self.proposal_cost_model_learned_controller_path is not None
+            and not self.proposal_cost_model_learned_controller_path.strip()
+        ):
+            raise ValueError(
+                "proposal_cost_model_learned_controller_path must not be empty when provided."
+            )
+        if (
+            self.proposal_cost_model_controller
+            and self.proposal_cost_model_mode == "round"
+            and self.proposal_cost_model_round_selection_mode == "learned_binary"
+            and self.proposal_cost_model_learned_controller_path is None
+        ):
+            raise ValueError(
+                "proposal_cost_model_learned_controller_path must be provided when "
+                "proposal_cost_model_round_selection_mode='learned_binary'."
             )
         if self.proposal_cost_model_after_full_accept_logit_gap_threshold is not None and (
             self.proposal_cost_model_after_full_accept_logit_gap_threshold <= 0.0
@@ -383,6 +406,11 @@ def _load_decode_config(data: dict) -> DecodeConfig:
         ),
         proposal_cost_model_round_selection_mode=str(
             raw.get("proposal_cost_model_round_selection_mode", "best_total_score")
+        ),
+        proposal_cost_model_learned_controller_path=_load_optional_str(
+            raw,
+            key="proposal_cost_model_learned_controller_path",
+            default=None,
         ),
         proposal_cost_model_after_full_accept_logit_gap_threshold=_load_optional_float(
             raw,

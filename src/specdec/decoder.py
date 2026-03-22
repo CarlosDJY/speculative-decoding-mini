@@ -20,6 +20,10 @@ from .adapters.hf import HFModelAdapter
 from .config import DecodeConfig, SamplingConfig
 from .exceptions import InvalidProbabilityError
 from .forward_breakdown import forward_breakdown_scope
+from .learned_controller import (
+    LearnedRoundControllerArtifact,
+    build_learned_round_controller_feature_dict,
+)
 from .metrics import MetricsTracker
 from .profiling import profile_block, profiled
 from .sampling import Sampler, correction_distribution
@@ -37,6 +41,7 @@ class _RoundCostModelPlan:
     acceptance_context_key: str | None
     guardrail_reason: str | None
     round_selection_mode: str
+    continue_probability: float | None = None
     marginal_future_accept_probability: float | None = None
 
 
@@ -58,6 +63,7 @@ class SpeculativeDecoder:
         self.sampler = Sampler(sampling_config, seed=seed)
         self._draft_layer_variant_label = resolve_draft_layer_variant_label(draft_model)
         self._acceptance_calibration_model: GapAcceptanceCalibrationModel | None = None
+        self._learned_round_controller_artifact: LearnedRoundControllerArtifact | None = None
         if (
             self.decode_config.proposal_logit_gap_threshold is not None
             and self.sampling_config.strategy != "greedy"
@@ -87,6 +93,16 @@ class SpeculativeDecoder:
             )
             self._acceptance_calibration_model = GapAcceptanceCalibrationModel.load(
                 calibration_path
+            )
+        if self._uses_learned_round_level_cost_model_controller():
+            artifact_path = self.decode_config.proposal_cost_model_learned_controller_path
+            if artifact_path is None:
+                raise ValueError(
+                    "decode.proposal_cost_model_round_selection_mode='learned_binary' "
+                    "requires a learned controller artifact path."
+                )
+            self._learned_round_controller_artifact = LearnedRoundControllerArtifact.load(
+                artifact_path
             )
         if (
             self.decode_config.round_single_step_logit_gap_threshold is not None
@@ -551,6 +567,7 @@ class SpeculativeDecoder:
             estimated_accept_probability: float | None = None
             expected_continue_value_ms: float | None = None
             continued_by_cost_model: bool | None = None
+            cost_model_continue_probability: float | None = None
             cost_model_selected_total_length: int | None = None
             cost_model_best_score_ms: float | None = None
             cost_model_stop_score_ms: float | None = None
@@ -595,6 +612,7 @@ class SpeculativeDecoder:
                     previous_round_state_label=previous_round_state_label,
                 )
                 estimated_accept_probability = round_plan.selected_accept_probability
+                cost_model_continue_probability = round_plan.continue_probability
                 cost_model_acceptance_context_key = round_plan.acceptance_context_key
                 cost_model_selected_total_length = round_plan.selected_total_length
                 cost_model_best_score_ms = round(
@@ -613,11 +631,16 @@ class SpeculativeDecoder:
                     round_plan.score_improvement_ms,
                     6,
                 )
-                continued_by_cost_model = (
-                    round_plan.selected_total_length > len(observed_proposal_logit_gaps)
-                    and round_plan.score_improvement_ms
-                    >= self.decode_config.proposal_cost_model_margin_ms
-                )
+                if round_plan.round_selection_mode == "learned_binary":
+                    continued_by_cost_model = (
+                        round_plan.selected_total_length > len(observed_proposal_logit_gaps)
+                    )
+                else:
+                    continued_by_cost_model = (
+                        round_plan.selected_total_length > len(observed_proposal_logit_gaps)
+                        and round_plan.score_improvement_ms
+                        >= self.decode_config.proposal_cost_model_margin_ms
+                    )
                 cost_model_guardrail_reason = round_plan.guardrail_reason
                 cost_model_round_selection_mode = round_plan.round_selection_mode
                 cost_model_marginal_future_accept_probability = (
@@ -641,6 +664,7 @@ class SpeculativeDecoder:
                     estimated_accept_probability=estimated_accept_probability,
                     expected_continue_value_ms=expected_continue_value_ms,
                     continued_by_cost_model=continued_by_cost_model,
+                    cost_model_continue_probability=cost_model_continue_probability,
                     cost_model_selected_total_length=cost_model_selected_total_length,
                     cost_model_best_score_ms=cost_model_best_score_ms,
                     cost_model_stop_score_ms=cost_model_stop_score_ms,
@@ -785,6 +809,9 @@ class SpeculativeDecoder:
             draft_token_cost_model_continue_decisions=[
                 step.continued_by_cost_model for step in proposal_steps
             ],
+            draft_token_cost_model_continue_probabilities=[
+                step.cost_model_continue_probability for step in proposal_steps
+            ],
             draft_token_cost_model_selected_total_lengths=[
                 step.cost_model_selected_total_length for step in proposal_steps
             ],
@@ -835,6 +862,11 @@ class SpeculativeDecoder:
     def _uses_round_level_cost_model_controller(self) -> bool:
         return self._uses_cost_model_proposal_controller() and (
             self.decode_config.proposal_cost_model_mode == "round"
+        )
+
+    def _uses_learned_round_level_cost_model_controller(self) -> bool:
+        return self._uses_round_level_cost_model_controller() and (
+            self.decode_config.proposal_cost_model_round_selection_mode == "learned_binary"
         )
 
     def _proposal_cost_model_low_accept_max(self) -> int:
@@ -1222,6 +1254,41 @@ class SpeculativeDecoder:
             first_marginal_future_accept_probability,
         )
 
+    def _select_learned_binary_round_level_cost_model_plan(
+        self,
+        *,
+        observed_proposal_logit_gaps: Sequence[float],
+        proposal_length_cap: int,
+        remaining_generation_budget: int,
+        previous_round_state_label: str,
+        stop_score_ms: float,
+    ) -> tuple[int, float, float]:
+        artifact = self._learned_round_controller_artifact
+        if artifact is None:
+            raise RuntimeError(
+                "Round-level learned controller is missing a loaded artifact."
+            )
+        observed_count = len(observed_proposal_logit_gaps)
+        if observed_count >= proposal_length_cap:
+            return observed_count, stop_score_ms, 0.0
+
+        feature_dict = build_learned_round_controller_feature_dict(
+            observed_proposal_logit_gaps=[float(gap) for gap in observed_proposal_logit_gaps],
+            observed_count=observed_count,
+            proposal_length_cap=proposal_length_cap,
+            remaining_generation_budget=remaining_generation_budget,
+            previous_round_state_label=previous_round_state_label,
+        )
+        should_continue, continue_probability = artifact.should_continue(feature_dict)
+        expected_utility_delta_ms = artifact.expected_utility_delta_ms(feature_dict)
+        if not should_continue:
+            return observed_count, stop_score_ms, continue_probability
+        return (
+            observed_count + 1,
+            stop_score_ms + expected_utility_delta_ms,
+            continue_probability,
+        )
+
     def _estimate_round_level_future_accept_probability_from_observed_gap(
         self,
         *,
@@ -1316,9 +1383,22 @@ class SpeculativeDecoder:
         )
         round_selection_mode = self.decode_config.proposal_cost_model_round_selection_mode
         marginal_future_accept_probability: float | None = None
+        continue_probability: float | None = None
         if guardrail_reason is not None:
             best_score_ms = stop_score_ms
             selected_total_length = observed_count
+        elif round_selection_mode == "learned_binary":
+            (
+                selected_total_length,
+                best_score_ms,
+                continue_probability,
+            ) = self._select_learned_binary_round_level_cost_model_plan(
+                observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                proposal_length_cap=proposal_length_cap,
+                remaining_generation_budget=remaining_generation_budget,
+                previous_round_state_label=previous_round_state_label,
+                stop_score_ms=stop_score_ms,
+            )
         elif round_selection_mode == "greedy_marginal":
             (
                 selected_total_length,
@@ -1361,6 +1441,7 @@ class SpeculativeDecoder:
             acceptance_context_key=acceptance_context_key,
             guardrail_reason=guardrail_reason,
             round_selection_mode=round_selection_mode,
+            continue_probability=continue_probability,
             marginal_future_accept_probability=marginal_future_accept_probability,
         )
 

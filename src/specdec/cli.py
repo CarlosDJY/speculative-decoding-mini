@@ -25,6 +25,7 @@ from .benchmarking import (
     benchmark_transformers_proposal_policy_joint_search_configs,
     benchmark_transformers_round_gating_compare_config,
     calibrate_transformers_acceptance_model_config,
+    fit_transformers_learned_round_controller_config,
     profile_transformers_config,
 )
 from .config import (
@@ -1042,6 +1043,100 @@ def calibrate_acceptance_config(
     console.print(summary)
     console.print(metadata_table)
     console.print(f"Saved calibration JSON to: {output_path}")
+    console.print_json(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("fit-learned-round-controller-config")
+def fit_learned_round_controller_config(
+    config: Annotated[Path, typer.Option(help="YAML config file to use for data collection.")],
+    prompt_file: Annotated[
+        Path | None,
+        typer.Option(
+            help=(
+                "Optional UTF-8 text file containing one prompt per line. "
+                "When omitted, the prompt from the YAML config is used."
+            )
+        ),
+    ] = None,
+    warmup_runs: Annotated[
+        int,
+        typer.Option(help="Warmup runs per prompt before collecting traces."),
+    ] = 1,
+    repeat_runs: Annotated[
+        int,
+        typer.Option(help="Collected speculative runs per prompt."),
+    ] = 1,
+    model_type: Annotated[
+        str,
+        typer.Option(help="Offline learned-controller model type: linear or mlp."),
+    ] = "linear",
+    hidden_dim: Annotated[
+        int,
+        typer.Option(help="Hidden width used only for the mlp controller."),
+    ] = 8,
+    epochs: Annotated[
+        int,
+        typer.Option(help="Offline optimization epochs."),
+    ] = 200,
+    learning_rate: Annotated[
+        float,
+        typer.Option(help="Offline optimization learning rate."),
+    ] = 0.05,
+    validation_fraction: Annotated[
+        float,
+        typer.Option(help="Validation split fraction used during fitting."),
+    ] = 0.25,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for the fit report, dataset, and artifact JSON files."),
+    ] = Path("outputs/analysis/learned_round_controller"),
+) -> None:
+    parsed = load_transformers_run_config(config)
+    prompts = (
+        [
+            line.strip()
+            for line in prompt_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if prompt_file is not None
+        else None
+    )
+    payload, output_path, artifact_path = fit_transformers_learned_round_controller_config(
+        parsed,
+        prompts=prompts,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        model_type=model_type,  # type: ignore[arg-type]
+        hidden_dim=hidden_dim,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        validation_fraction=validation_fraction,
+        output_dir=output_dir,
+    )
+
+    summary = Table(title="Learned Round Controller Fit")
+    summary.add_column("Field")
+    summary.add_column("Value")
+    summary.add_row("Model Type", str(payload["config"]["model_type"]))
+    summary.add_row("Prompt Count", str(payload["prompt_count"]))
+    summary.add_row(
+        "Generation Count",
+        str(payload["collection_summary"]["generation_count"]),
+    )
+    summary.add_row("Example Count", str(payload["collection_summary"]["example_count"]))
+    summary.add_row(
+        "Positive Label Ratio",
+        str(payload["training_summary"]["positive_label_ratio"]),
+    )
+    summary.add_row(
+        "Validation Policy Gain (ms)",
+        str(payload["training_summary"]["validation_policy_gain_ms"]),
+    )
+    summary.add_row("Threshold", str(payload["training_summary"].get("threshold", "artifact")))
+
+    console.print(summary)
+    console.print(f"Saved fit report JSON to: {output_path}")
+    console.print(f"Saved learned controller artifact to: {artifact_path}")
     console.print_json(json.dumps(payload, ensure_ascii=False))
 
 

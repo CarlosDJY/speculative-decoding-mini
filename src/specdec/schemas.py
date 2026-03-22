@@ -11,6 +11,7 @@ class ProposalStep:
     estimated_accept_probability: float | None = None
     expected_continue_value_ms: float | None = None
     continued_by_cost_model: bool | None = None
+    cost_model_continue_probability: float | None = None
     cost_model_selected_total_length: int | None = None
     cost_model_best_score_ms: float | None = None
     cost_model_stop_score_ms: float | None = None
@@ -34,6 +35,9 @@ class RoundTrace:
         default_factory=list
     )
     draft_token_cost_model_continue_decisions: list[bool | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_continue_probabilities: list[float | None] = field(
         default_factory=list
     )
     draft_token_cost_model_selected_total_lengths: list[int | None] = field(
