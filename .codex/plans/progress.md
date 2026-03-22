@@ -35,6 +35,31 @@
   - `95e5a96`
     - `Record validation for prompt-set compare iteration`
 
+### Prompt-set mismatch root-cause investigation
+
+- Reproduced the same four mismatch prompts directly outside the compare runner.
+- Confirmed the mismatch is not in:
+  - compare payload aggregation
+  - prompt-file handling
+  - the target-only exact/full-forward baseline
+- Confirmed two distinct maintained-path failures:
+  - live target-session drift on `prompt_3`, `prompt_6`, `prompt_9`
+  - fresh multi-token cached verify mismatch on `prompt_10`
+- Wrote:
+  - `.codex/research/prompt_set_mismatch_root_cause_20260323.md`
+- Ran a fresh real-model three-way prompt-set compare:
+  - artifact:
+    - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_followup/benchmark_proposal_policy_prompt_set_compare_20260323_090658_881900.json`
+  - ranking:
+    - `gain_vs_stop`
+    - `runtime_aligned`
+    - `heuristic`
+  - correctness stayed at:
+    - `6 / 10`
+- Fixed a Windows CLI output bug:
+  - hardened `src/specdec/cli.py::_print_json_payload(...)`
+  - added `tests/test_cli.py`
+
 ### Prompt-set mismatch diagnosis and rerun
 
 - Diagnosed the four mismatch prompts with token-level diff and culprit

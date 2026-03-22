@@ -29,6 +29,12 @@ not just one hand-picked prompt.
 - documentation: complete
 - git sync: complete
 
+## Follow-Up Investigation
+
+- mismatch root-cause investigation: complete
+- real-model three-way follow-up compare: complete
+- Windows CLI output fix: complete
+
 ## Validation
 
 - `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
@@ -66,3 +72,44 @@ Current caution:
 - prompt-set correctness only matches target-only on `6 / 10` prompts for all
   three speculative variants
 - treat the runtime win as promising but not final until this is understood
+
+## Root-Cause Outcome
+
+- compare runner:
+  - not the source of the mismatch
+- target-only exact/full-forward baseline:
+  - not the source of the mismatch
+- maintained greedy speculative path:
+  - confirmed source of the mismatch
+
+Two failure modes are now separated:
+
+1. live target-session drift
+   - `prompt_3`
+   - `prompt_6`
+   - `prompt_9`
+2. fresh multi-token cached verify mismatch
+   - `prompt_10`
+
+## Follow-Up Compare
+
+- artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_followup/benchmark_proposal_policy_prompt_set_compare_20260323_090658_881900.json`
+- aggregate result:
+  - target-only:
+    - `1.770343 s`
+  - heuristic:
+    - `1.786247 s`
+  - gain-vs-stop:
+    - `1.552796 s`
+  - runtime-aligned:
+    - `1.634519 s`
+- ranking stayed the same:
+  1. `gain_vs_stop`
+  2. `runtime_aligned`
+  3. `heuristic`
+- follow-up prompt-level wins:
+  - `gain_vs_stop`:
+    - `9 / 10`
+  - `runtime_aligned`:
+    - `1 / 10`

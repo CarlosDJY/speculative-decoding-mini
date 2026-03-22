@@ -3278,3 +3278,39 @@
     compare
   - but the current broad wall-clock win should not be treated as final until the
     prompt-set correctness gap is understood
+
+## 2026-03-23 Prompt-Set Mismatch Root-Cause Addendum
+
+- Direct single-prompt reproduction confirmed the mismatch is not created by the
+  prompt-set compare runner itself.
+- The mismatch source is the maintained HF-native greedy speculative path, not the
+  exact full-forward target-only reference.
+- Two distinct failure modes are now confirmed:
+  - live target-session drift on:
+    - `prompt_3`
+    - `prompt_6`
+    - `prompt_9`
+  - fresh multi-token cached verify mismatch on:
+    - `prompt_10`
+- Key evidence:
+  - for `prompt_3`, `prompt_6`, `prompt_9`:
+    - exact prefix and live logical prefix match
+    - fresh cached verify matches exact
+    - live cached verify does not
+  - for `prompt_10`:
+    - fresh cached verify already disagrees with exact on the mismatch round
+    - live cached verify matches that same fresh cached answer
+- Root-cause note:
+  - `.codex/research/prompt_set_mismatch_root_cause_20260323.md`
+- New follow-up compare artifact on current HEAD:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_followup/benchmark_proposal_policy_prompt_set_compare_20260323_090658_881900.json`
+- Follow-up aggregate ranking stayed stable:
+  - `gain_vs_stop`
+  - `runtime_aligned`
+  - `heuristic`
+- Follow-up correctness also stayed stable:
+  - `6 / 10` prompt matches for each speculative variant
+- Additional engineering fix:
+  - hardened `src/specdec/cli.py::_print_json_payload(...)` against Windows
+    `UnicodeEncodeError`
+  - added regression coverage in `tests/test_cli.py`
