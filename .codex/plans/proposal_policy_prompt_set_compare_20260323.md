@@ -27,7 +27,7 @@ not just one hand-picked prompt.
 - implementation: complete
 - tests: complete
 - documentation: complete
-- git sync: pending
+- git sync: complete
 
 ## Validation
 
@@ -36,6 +36,15 @@ not just one hand-picked prompt.
   - `161 passed`
 - `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
   - passed
+
+## Git Sync
+
+- `1a75aa9`
+  - `Add prompt-set proposal policy compare runner`
+- `bbf61e1`
+  - `Update findings with prompt-set compare results`
+- `95e5a96`
+  - `Record validation for prompt-set compare iteration`
 
 ## Key Outcome
 

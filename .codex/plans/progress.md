@@ -24,5 +24,10 @@
     - `161 passed`
   - `ruff check src/specdec tests`
     - passed
-- Pending at this point:
-  - git commit
+- Git sync:
+  - `1a75aa9`
+    - `Add prompt-set proposal policy compare runner`
+  - `bbf61e1`
+    - `Update findings with prompt-set compare results`
+  - `95e5a96`
+    - `Record validation for prompt-set compare iteration`
