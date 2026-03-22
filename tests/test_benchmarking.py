@@ -316,6 +316,8 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
             proposal_cost_model_future_token_value_ms=50.9,
             proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
             proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            proposal_cost_model_round_selection_mode="greedy_marginal",
+            proposal_cost_model_after_full_accept_logit_gap_threshold=1.0,
             proposal_cost_model_gap_logit_midpoint=1.25,
             proposal_cost_model_gap_logit_scale=1.5,
             proposal_cost_model_observed_quality_weight=0.75,
@@ -341,6 +343,8 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
         payload["proposal_cost_model_acceptance_calibration_path"]
         == "outputs/analysis/demo.json"
     )
+    assert payload["proposal_cost_model_round_selection_mode"] == "greedy_marginal"
+    assert payload["proposal_cost_model_after_full_accept_logit_gap_threshold"] == 1.0
     assert payload["proposal_cost_model_gap_logit_midpoint"] == 1.25
     assert payload["proposal_cost_model_gap_logit_scale"] == 1.5
     assert payload["proposal_cost_model_observed_quality_weight"] == 0.75
@@ -943,6 +947,12 @@ def test_benchmark_transformers_proposal_policy_compare_configs_builds_payload(
             "proposal_cost_model_controller"
         ]
         is True
+    )
+    assert (
+        payload["variant_decode_configs"]["round_controller"][
+            "proposal_cost_model_round_selection_mode"
+        ]
+        == "best_total_score"
     )
     assert (
         payload["round_controller_vs_heuristic"][

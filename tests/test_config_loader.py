@@ -253,6 +253,43 @@ def test_load_transformers_run_config_reads_round_cost_model_verify_schedule(
     ]
 
 
+def test_load_transformers_run_config_reads_round_cost_model_selection_controls(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "runtime: transformers",
+                "draft_model:",
+                "  model_name: HuggingFaceTB/SmolLM2-135M",
+                "target_model:",
+                "  model_name: HuggingFaceTB/SmolLM2-1.7B",
+                "decode:",
+                "  gamma: 2",
+                "  proposal_cost_model_controller: true",
+                "  proposal_cost_model_mode: round",
+                "  proposal_cost_model_draft_append_ms: 27.4",
+                "  proposal_cost_model_future_token_value_ms: 50.9",
+                "  proposal_cost_model_target_verify_ms_by_proposal_length: [18.4, 24.0]",
+                "  proposal_cost_model_acceptance_calibration_path: outputs/analysis/demo.json",
+                "  proposal_cost_model_round_selection_mode: greedy_marginal",
+                "  proposal_cost_model_after_full_accept_logit_gap_threshold: 1.0",
+                "  max_new_tokens: 64",
+                "sampling:",
+                "  strategy: greedy",
+                'prompt: "Speculative decoding is"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_transformers_run_config(config_path)
+
+    assert config.decode.proposal_cost_model_round_selection_mode == "greedy_marginal"
+    assert config.decode.proposal_cost_model_after_full_accept_logit_gap_threshold == 1.0
+
+
 def test_load_transformers_run_config_reads_round_single_step_controls(
     tmp_path: Path,
 ) -> None:
@@ -457,6 +494,14 @@ def test_decode_config_rejects_invalid_proposal_logit_gap_start_step() -> None:
         DecodeConfig(gamma=2, proposal_logit_gap_start_step=0)
 
 
+def test_decode_config_rejects_invalid_round_selection_mode() -> None:
+    with pytest.raises(ValueError, match="proposal_cost_model_round_selection_mode"):
+        DecodeConfig(
+            gamma=2,
+            proposal_cost_model_round_selection_mode="bad_mode",
+        )
+
+
 def test_decode_config_rejects_cost_model_with_logit_gap_threshold() -> None:
     with pytest.raises(ValueError, match="cannot be combined"):
         DecodeConfig(
@@ -503,6 +548,14 @@ def test_decode_config_rejects_invalid_cost_model_parameters() -> None:
         DecodeConfig(gamma=2, proposal_cost_model_observed_quality_weight=-0.1)
     with pytest.raises(ValueError, match="proposal_cost_model_margin_ms"):
         DecodeConfig(gamma=2, proposal_cost_model_margin_ms=-0.1)
+    with pytest.raises(
+        ValueError,
+        match="proposal_cost_model_after_full_accept_logit_gap_threshold",
+    ):
+        DecodeConfig(
+            gamma=2,
+            proposal_cost_model_after_full_accept_logit_gap_threshold=0.0,
+        )
 
 
 def test_decode_config_rejects_empty_round_cost_model_verify_schedule() -> None:

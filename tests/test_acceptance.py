@@ -152,6 +152,53 @@ def test_gap_acceptance_calibration_model_uses_context_prior_when_step_is_missin
     assert context_future_prior > default_step_1 + 0.5
 
 
+def test_gap_acceptance_calibration_model_estimates_next_step_acceptance_from_observed_gap(
+) -> None:
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(6):
+        builder.add_next_step_example(
+            observed_gap=6.0,
+            next_step_accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+        )
+    for _ in range(6):
+        builder.add_next_step_example(
+            observed_gap=0.2,
+            next_step_accepted=False,
+            layer_variant_label="base",
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+        )
+
+    model = builder.build_model()
+
+    high_gap_probability = model.estimate_next_step_accept_probability_from_observed_gap(
+        gap=6.0,
+        layer_variant_label="base",
+        previous_round_state_label="after_full_accept",
+        observed_step_index=1,
+        fallback_prior_probability=0.5,
+    )
+    low_gap_probability = model.estimate_next_step_accept_probability_from_observed_gap(
+        gap=0.2,
+        layer_variant_label="base",
+        previous_round_state_label="after_full_accept",
+        observed_step_index=1,
+        fallback_prior_probability=0.5,
+    )
+
+    assert high_gap_probability > 0.8
+    assert low_gap_probability < 0.2
+
+
 def test_gap_acceptance_calibration_builder_reads_round_trace_states() -> None:
     result = GenerationResult(
         prompt_token_ids=[1],
@@ -208,6 +255,16 @@ def test_gap_acceptance_calibration_builder_reads_round_trace_states() -> None:
             layer_variant_label="base",
             previous_round_state_label="start",
             step_index=2,
+        )
+        < 0.3
+    )
+    assert (
+        model.estimate_next_step_accept_probability_from_observed_gap(
+            gap=5.0,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            observed_step_index=1,
+            fallback_prior_probability=0.5,
         )
         < 0.3
     )

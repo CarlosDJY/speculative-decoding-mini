@@ -74,6 +74,9 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "proposal_logit_gap_start_step": config.decode.proposal_logit_gap_start_step,
         "proposal_cost_model_controller": config.decode.proposal_cost_model_controller,
         "proposal_cost_model_mode": config.decode.proposal_cost_model_mode,
+        "proposal_cost_model_round_selection_mode": (
+            config.decode.proposal_cost_model_round_selection_mode
+        ),
         "proposal_cost_model_draft_append_ms": (
             config.decode.proposal_cost_model_draft_append_ms
         ),
@@ -88,6 +91,9 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         ),
         "proposal_cost_model_acceptance_calibration_path": (
             config.decode.proposal_cost_model_acceptance_calibration_path
+        ),
+        "proposal_cost_model_after_full_accept_logit_gap_threshold": (
+            config.decode.proposal_cost_model_after_full_accept_logit_gap_threshold
         ),
         "proposal_cost_model_gap_logit_midpoint": (
             config.decode.proposal_cost_model_gap_logit_midpoint
@@ -136,6 +142,9 @@ def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict
     return {
         "proposal_cost_model_controller": decode_config.proposal_cost_model_controller,
         "proposal_cost_model_mode": decode_config.proposal_cost_model_mode,
+        "proposal_cost_model_round_selection_mode": (
+            decode_config.proposal_cost_model_round_selection_mode
+        ),
         "proposal_cost_model_draft_append_ms": (
             decode_config.proposal_cost_model_draft_append_ms
         ),
@@ -150,6 +159,9 @@ def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict
         ),
         "proposal_cost_model_acceptance_calibration_path": (
             decode_config.proposal_cost_model_acceptance_calibration_path
+        ),
+        "proposal_cost_model_after_full_accept_logit_gap_threshold": (
+            decode_config.proposal_cost_model_after_full_accept_logit_gap_threshold
         ),
         "proposal_cost_model_gap_logit_midpoint": (
             decode_config.proposal_cost_model_gap_logit_midpoint

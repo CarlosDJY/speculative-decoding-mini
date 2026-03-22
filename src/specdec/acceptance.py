@@ -26,6 +26,8 @@ class GapAcceptanceCalibrationContext:
     overall: dict[str, int]
     by_step: dict[str, dict[str, int]]
     bins_by_step: dict[str, dict[str, dict[str, int]]]
+    next_step_by_observed_step: dict[str, dict[str, int]]
+    next_step_bins_by_observed_step: dict[str, dict[str, dict[str, int]]]
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,12 @@ class GapAcceptanceCalibrationModel:
                 bins_by_step=_normalize_step_bin_payloads(
                     raw_context.get("bins_by_step", {})
                 ),
+                next_step_by_observed_step=_normalize_step_count_payloads(
+                    raw_context.get("next_step_by_observed_step", {})
+                ),
+                next_step_bins_by_observed_step=_normalize_step_bin_payloads(
+                    raw_context.get("next_step_bins_by_observed_step", {})
+                ),
             )
         if DEFAULT_ACCEPTANCE_CONTEXT_KEY not in contexts:
             raise ValueError(
@@ -102,6 +110,12 @@ class GapAcceptanceCalibrationModel:
                     "overall": dict(context.overall),
                     "by_step": json.loads(json.dumps(context.by_step)),
                     "bins_by_step": json.loads(json.dumps(context.bins_by_step)),
+                    "next_step_by_observed_step": json.loads(
+                        json.dumps(context.next_step_by_observed_step)
+                    ),
+                    "next_step_bins_by_observed_step": json.loads(
+                        json.dumps(context.next_step_bins_by_observed_step)
+                    ),
                 }
                 for context_key, context in self.contexts.items()
             },
@@ -185,6 +199,46 @@ class GapAcceptanceCalibrationModel:
                     fallback_prior=default_prior,
                 )
             return context_prior
+        return default_prior
+
+    def estimate_next_step_accept_probability_from_observed_gap(
+        self,
+        *,
+        gap: float,
+        layer_variant_label: str,
+        previous_round_state_label: str,
+        observed_step_index: int,
+        fallback_prior_probability: float,
+    ) -> float:
+        bin_key = str(self._gap_bin_index(gap))
+        step_key = str(int(observed_step_index))
+        default_prior = float(fallback_prior_probability)
+        for context_key in build_acceptance_context_lookup_order(
+            layer_variant_label=layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+        ):
+            context = self.contexts.get(context_key)
+            if context is None:
+                continue
+            step_payload = context.next_step_by_observed_step.get(step_key)
+            bin_payload = context.next_step_bins_by_observed_step.get(step_key, {}).get(bin_key)
+            if (
+                bin_payload is not None
+                and int(bin_payload["sample_count"]) >= self.min_bin_samples
+            ):
+                return self._smoothed_rate(
+                    bin_payload,
+                    prior_probability=default_prior,
+                )
+            if (
+                step_payload is not None
+                and int(step_payload["sample_count"]) >= self.min_step_samples
+            ):
+                return self._smoothed_rate(
+                    step_payload,
+                    prior_probability=default_prior,
+                )
+            return default_prior
         return default_prior
 
     def _resolve_step_prior(
@@ -284,6 +338,15 @@ class GapAcceptanceCalibrationBuilder:
                     previous_round_state_label=previous_round_state_label,
                     step_index=step_offset + 1,
                 )
+                if step_offset + 1 >= verified_step_count:
+                    continue
+                self.add_next_step_example(
+                    observed_gap=float(gap),
+                    next_step_accepted=len(trace.accepted_token_ids) >= (step_offset + 2),
+                    layer_variant_label=layer_variant_label,
+                    previous_round_state_label=previous_round_state_label,
+                    observed_step_index=step_offset + 1,
+                )
 
     def add_example(
         self,
@@ -313,12 +376,48 @@ class GapAcceptanceCalibrationBuilder:
                 accepted=accepted,
             )
 
+    def add_next_step_example(
+        self,
+        *,
+        observed_gap: float,
+        next_step_accepted: bool,
+        layer_variant_label: str,
+        previous_round_state_label: str,
+        observed_step_index: int,
+    ) -> None:
+        bin_key = str(self._gap_bin_index(observed_gap))
+        step_key = str(int(observed_step_index))
+        for context_key in _expanded_context_keys(
+            layer_variant_label=layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+        ):
+            context = self._contexts.setdefault(context_key, _empty_context_payload())
+            _increment_count(
+                context["next_step_by_observed_step"].setdefault(
+                    step_key,
+                    _empty_count_payload(),
+                ),
+                accepted=next_step_accepted,
+            )
+            _increment_count(
+                context["next_step_bins_by_observed_step"]
+                .setdefault(step_key, {})
+                .setdefault(bin_key, _empty_count_payload()),
+                accepted=next_step_accepted,
+            )
+
     def build_model(self) -> GapAcceptanceCalibrationModel:
         contexts = {
             context_key: GapAcceptanceCalibrationContext(
                 overall=dict(context["overall"]),
                 by_step=json.loads(json.dumps(context["by_step"])),
                 bins_by_step=json.loads(json.dumps(context["bins_by_step"])),
+                next_step_by_observed_step=json.loads(
+                    json.dumps(context["next_step_by_observed_step"])
+                ),
+                next_step_bins_by_observed_step=json.loads(
+                    json.dumps(context["next_step_bins_by_observed_step"])
+                ),
             )
             for context_key, context in self._contexts.items()
         }
@@ -465,6 +564,8 @@ def _empty_context_payload() -> dict[str, Any]:
         "overall": _empty_count_payload(),
         "by_step": {},
         "bins_by_step": {},
+        "next_step_by_observed_step": {},
+        "next_step_bins_by_observed_step": {},
     }
 
 

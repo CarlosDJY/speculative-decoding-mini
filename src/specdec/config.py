@@ -12,6 +12,7 @@ TargetVerifyMode = Literal["incremental", "cached_batched"]
 HFCacheImplementation = Literal["dynamic", "static"]
 HFQuantizationMode = Literal["bitsandbytes_8bit", "bitsandbytes_4bit"]
 ProposalCostModelMode = Literal["step", "round"]
+ProposalRoundSelectionMode = Literal["best_total_score", "greedy_marginal"]
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,10 @@ class DecodeConfig:
     proposal_cost_model_target_verify_ms: float | None = None
     proposal_cost_model_target_verify_ms_by_proposal_length: list[float] | None = None
     proposal_cost_model_acceptance_calibration_path: str | None = None
+    proposal_cost_model_round_selection_mode: ProposalRoundSelectionMode = (
+        "best_total_score"
+    )
+    proposal_cost_model_after_full_accept_logit_gap_threshold: float | None = None
     proposal_cost_model_gap_logit_midpoint: float = 1.0
     proposal_cost_model_gap_logit_scale: float = 2.0
     proposal_cost_model_observed_quality_weight: float = 0.0
@@ -88,6 +93,14 @@ class DecodeConfig:
             raise ValueError("proposal_logit_gap_start_step must be > 0.")
         if self.proposal_cost_model_mode not in {"step", "round"}:
             raise ValueError("proposal_cost_model_mode must be one of: step, round")
+        if self.proposal_cost_model_round_selection_mode not in {
+            "best_total_score",
+            "greedy_marginal",
+        }:
+            raise ValueError(
+                "proposal_cost_model_round_selection_mode must be one of: "
+                "best_total_score, greedy_marginal"
+            )
         if (
             self.proposal_cost_model_controller
             and self.proposal_logit_gap_threshold is not None
@@ -167,6 +180,13 @@ class DecodeConfig:
         ):
             raise ValueError(
                 "proposal_cost_model_acceptance_calibration_path must not be empty when provided."
+            )
+        if self.proposal_cost_model_after_full_accept_logit_gap_threshold is not None and (
+            self.proposal_cost_model_after_full_accept_logit_gap_threshold <= 0.0
+        ):
+            raise ValueError(
+                "proposal_cost_model_after_full_accept_logit_gap_threshold must be > 0 "
+                "when provided."
             )
         if self.proposal_cost_model_gap_logit_scale <= 0.0:
             raise ValueError("proposal_cost_model_gap_logit_scale must be > 0.")
@@ -360,6 +380,13 @@ def _load_decode_config(data: dict) -> DecodeConfig:
             raw,
             key="proposal_cost_model_acceptance_calibration_path",
             default=None,
+        ),
+        proposal_cost_model_round_selection_mode=str(
+            raw.get("proposal_cost_model_round_selection_mode", "best_total_score")
+        ),
+        proposal_cost_model_after_full_accept_logit_gap_threshold=_load_optional_float(
+            raw,
+            key="proposal_cost_model_after_full_accept_logit_gap_threshold",
         ),
         proposal_cost_model_gap_logit_midpoint=float(
             raw.get("proposal_cost_model_gap_logit_midpoint", 1.0)

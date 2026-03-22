@@ -645,7 +645,7 @@ def test_round_level_cost_model_controller_can_discount_future_prior_with_observ
         proposal_cost_model_future_token_value_ms=10.0,
         proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
         proposal_cost_model_acceptance_calibration_path=str(calibration_path),
-        max_new_tokens=4,
+        max_new_tokens=6,
         target_verify_mode="cached_batched",
     )
     sampling_config = SamplingConfig(strategy="greedy")
@@ -684,6 +684,197 @@ def test_round_level_cost_model_controller_can_discount_future_prior_with_observ
     assert without_quality_signal.selected_total_length == 2
     assert with_quality_signal.selected_total_length == 1
     assert with_quality_signal.quality_adjustment < 0.0
+
+
+def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mode(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(5):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            step_index=1,
+        )
+    for _ in range(5):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            step_index=2,
+        )
+    for _ in range(5):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            step_index=3,
+        )
+    for _ in range(5):
+        builder.add_next_step_example(
+            observed_gap=8.0,
+            next_step_accepted=False,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+        )
+    calibration_path = tmp_path / "acceptance_marginal.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    common_kwargs = dict(
+        gamma=3,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=25.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 6.0, 6.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        max_new_tokens=6,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    best_total_plan = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_round_selection_mode="best_total_score",
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    )._select_round_level_cost_model_plan(
+        observed_proposal_logit_gaps=[8.0],
+        proposal_length_cap=3,
+        remaining_generation_budget=6,
+        previous_round_state_label="after_full_accept",
+    )
+    greedy_marginal_plan = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_round_selection_mode="greedy_marginal",
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    )._select_round_level_cost_model_plan(
+        observed_proposal_logit_gaps=[8.0],
+        proposal_length_cap=3,
+        remaining_generation_budget=6,
+        previous_round_state_label="after_full_accept",
+    )
+
+    assert best_total_plan.selected_total_length == 3
+    assert greedy_marginal_plan.selected_total_length == 1
+    assert greedy_marginal_plan.round_selection_mode == "greedy_marginal"
+    assert greedy_marginal_plan.best_score_ms == greedy_marginal_plan.stop_score_ms
+    assert greedy_marginal_plan.marginal_future_accept_probability < 0.5
+
+
+def test_round_level_cost_model_after_full_accept_guardrail_preserves_correctness_and_marks_traces(
+    tmp_path,
+) -> None:
+    draft, target = _build_soft_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for previous_round_state_label in ("start", "after_full_accept"):
+        for step_index in (1, 2):
+            for _ in range(4):
+                builder.add_example(
+                    gap=2.0,
+                    accepted=True,
+                    layer_variant_label=draft.model_name,
+                    previous_round_state_label=previous_round_state_label,
+                    step_index=step_index,
+                )
+    calibration_path = tmp_path / "acceptance_guardrail.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    common_kwargs = dict(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_draft_append_ms=0.1,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        max_new_tokens=6,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    baseline_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_round_selection_mode="greedy_marginal",
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    guarded_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **common_kwargs,
+            proposal_cost_model_round_selection_mode="greedy_marginal",
+            proposal_cost_model_after_full_accept_logit_gap_threshold=3.0,
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=DecodeConfig(**common_kwargs),
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert guarded_result.generated_token_ids == baseline_ids
+    assert guarded_result.metrics.draft_model_calls < baseline_result.metrics.draft_model_calls
+    assert any(
+        reason == "after_full_accept_logit_gap_guardrail"
+        for trace in guarded_result.round_traces
+        for reason in trace.draft_token_cost_model_guardrail_reasons
+        if reason is not None
+    )
+    assert any(
+        mode == "greedy_marginal"
+        for trace in guarded_result.round_traces
+        for mode in trace.draft_token_cost_model_round_selection_modes
+        if mode is not None
+    )
+    assert any(
+        trace.proposal_round_state == "after_full_accept"
+        and "after_full_accept_logit_gap_guardrail"
+        in trace.draft_token_cost_model_guardrail_reasons
+        for trace in guarded_result.round_traces
+    )
 
 
 def test_round_trace_records_round_state_transitions_for_next_round() -> None:
@@ -1339,6 +1530,36 @@ def _build_identical_batched_count_models() -> tuple[
         },
         eos_token="<eos>",
         name="draft-identical-batched-count",
+    )
+    return draft, target
+
+
+def _build_soft_identical_batched_count_models() -> tuple[
+    BatchedCountBigramAdapter,
+    BatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "D", "<eos>"]
+    start_probabilities = [0.90, 0.05, 0.03, 0.01, 0.01]
+    transition_probabilities = {
+        "A": [0.05, 0.90, 0.03, 0.01, 0.01],
+        "B": [0.01, 0.05, 0.90, 0.03, 0.01],
+        "C": [0.01, 0.01, 0.05, 0.90, 0.03],
+        "D": [0.01, 0.01, 0.01, 0.05, 0.92],
+        "<eos>": [0.00, 0.00, 0.00, 0.00, 1.00],
+    }
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=start_probabilities,
+        transition_probabilities=transition_probabilities,
+        eos_token="<eos>",
+        name="target-soft-identical-batched-count",
+    )
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=start_probabilities,
+        transition_probabilities=transition_probabilities,
+        eos_token="<eos>",
+        name="draft-soft-identical-batched-count",
     )
     return draft, target
 

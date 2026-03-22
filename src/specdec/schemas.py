@@ -16,6 +16,9 @@ class ProposalStep:
     cost_model_stop_score_ms: float | None = None
     cost_model_quality_adjustment: float | None = None
     cost_model_acceptance_context_key: str | None = None
+    cost_model_guardrail_reason: str | None = None
+    cost_model_round_selection_mode: str | None = None
+    cost_model_marginal_future_accept_probability: float | None = None
 
 
 @dataclass
@@ -47,6 +50,15 @@ class RoundTrace:
     )
     draft_token_cost_model_acceptance_context_keys: list[str | None] = field(
         default_factory=list
+    )
+    draft_token_cost_model_guardrail_reasons: list[str | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_round_selection_modes: list[str | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_marginal_future_accept_probabilities: list[float | None] = (
+        field(default_factory=list)
     )
     round_mode: str = "speculative"
     gating_reason: str | None = None
