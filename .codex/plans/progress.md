@@ -25,6 +25,9 @@
   - `ruff check src/specdec tests`
     - passed
 - Git sync:
+  - `1ad3d44`
+    - `Diagnose prompt-set mismatches and harden CLI JSON output`
+- Git sync:
   - `1a75aa9`
     - `Add prompt-set proposal policy compare runner`
   - `bbf61e1`

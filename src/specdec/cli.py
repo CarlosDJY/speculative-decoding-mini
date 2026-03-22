@@ -74,14 +74,18 @@ def _parse_float_schedule_option(raw_value: str) -> list[float]:
 
 def _print_json_payload(payload: object) -> None:
     unicode_json = json.dumps(payload, ensure_ascii=False)
+    ascii_json = json.dumps(payload, ensure_ascii=True)
     stream_encoding = getattr(console.file, "encoding", None) or sys.stdout.encoding
     if stream_encoding:
         try:
             unicode_json.encode(stream_encoding)
         except UnicodeEncodeError:
-            print(json.dumps(payload, ensure_ascii=True))
+            print(ascii_json)
             return
-    console.print_json(unicode_json)
+    try:
+        console.print_json(unicode_json)
+    except UnicodeEncodeError:
+        print(ascii_json)
 
 
 @app.command("check-env")

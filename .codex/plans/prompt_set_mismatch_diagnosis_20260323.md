@@ -16,7 +16,7 @@ ranking.
 - diagnosis: complete
 - rerun compare: complete
 - validation: complete
-- git sync: pending
+- git sync: complete
 
 ## Completed Work
 
@@ -63,3 +63,8 @@ ranking.
   - `161 passed`
 - `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
   - passed
+
+## Git Sync
+
+- `1ad3d44`
+  - `Diagnose prompt-set mismatches and harden CLI JSON output`
