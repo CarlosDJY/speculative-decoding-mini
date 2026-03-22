@@ -11,6 +11,7 @@ RuntimeKind = Literal["transformers", "vllm"]
 TargetVerifyMode = Literal["incremental", "cached_batched"]
 HFCacheImplementation = Literal["dynamic", "static"]
 HFQuantizationMode = Literal["bitsandbytes_8bit", "bitsandbytes_4bit"]
+ProposalCostModelMode = Literal["step", "round"]
 
 
 @dataclass(frozen=True)
@@ -33,8 +34,12 @@ class DecodeConfig:
     proposal_logit_gap_threshold: float | None = None
     proposal_logit_gap_start_step: int = 1
     proposal_cost_model_controller: bool = False
+    proposal_cost_model_mode: ProposalCostModelMode = "step"
     proposal_cost_model_draft_append_ms: float | None = None
     proposal_cost_model_future_token_value_ms: float | None = None
+    proposal_cost_model_target_verify_ms: float | None = None
+    proposal_cost_model_target_verify_ms_by_proposal_length: list[float] | None = None
+    proposal_cost_model_acceptance_calibration_path: str | None = None
     proposal_cost_model_gap_logit_midpoint: float = 1.0
     proposal_cost_model_gap_logit_scale: float = 2.0
     proposal_cost_model_margin_ms: float = 0.0
@@ -80,6 +85,8 @@ class DecodeConfig:
             raise ValueError("proposal_logit_gap_threshold must be > 0 when provided.")
         if self.proposal_logit_gap_start_step <= 0:
             raise ValueError("proposal_logit_gap_start_step must be > 0.")
+        if self.proposal_cost_model_mode not in {"step", "round"}:
+            raise ValueError("proposal_cost_model_mode must be one of: step, round")
         if (
             self.proposal_cost_model_controller
             and self.proposal_logit_gap_threshold is not None
@@ -105,6 +112,26 @@ class DecodeConfig:
                 "proposal_cost_model_controller is enabled."
             )
         if (
+            self.proposal_cost_model_controller
+            and self.proposal_cost_model_mode == "round"
+            and self.proposal_cost_model_target_verify_ms is None
+            and self.proposal_cost_model_target_verify_ms_by_proposal_length is None
+        ):
+            raise ValueError(
+                "proposal_cost_model_target_verify_ms or "
+                "proposal_cost_model_target_verify_ms_by_proposal_length must be "
+                "provided when proposal_cost_model_mode='round'."
+            )
+        if (
+            self.proposal_cost_model_controller
+            and self.proposal_cost_model_mode == "round"
+            and self.proposal_cost_model_acceptance_calibration_path is None
+        ):
+            raise ValueError(
+                "proposal_cost_model_acceptance_calibration_path must be provided "
+                "when proposal_cost_model_mode='round'."
+            )
+        if (
             self.proposal_cost_model_draft_append_ms is not None
             and self.proposal_cost_model_draft_append_ms <= 0.0
         ):
@@ -115,6 +142,30 @@ class DecodeConfig:
         ):
             raise ValueError(
                 "proposal_cost_model_future_token_value_ms must be > 0 when provided."
+            )
+        if (
+            self.proposal_cost_model_target_verify_ms is not None
+            and self.proposal_cost_model_target_verify_ms <= 0.0
+        ):
+            raise ValueError("proposal_cost_model_target_verify_ms must be > 0 when provided.")
+        if self.proposal_cost_model_target_verify_ms_by_proposal_length is not None:
+            if not self.proposal_cost_model_target_verify_ms_by_proposal_length:
+                raise ValueError(
+                    "proposal_cost_model_target_verify_ms_by_proposal_length must not "
+                    "be empty when provided."
+                )
+            for value in self.proposal_cost_model_target_verify_ms_by_proposal_length:
+                if value < 0.0:
+                    raise ValueError(
+                        "proposal_cost_model_target_verify_ms_by_proposal_length values "
+                        "must be >= 0."
+                    )
+        if (
+            self.proposal_cost_model_acceptance_calibration_path is not None
+            and not self.proposal_cost_model_acceptance_calibration_path.strip()
+        ):
+            raise ValueError(
+                "proposal_cost_model_acceptance_calibration_path must not be empty when provided."
             )
         if self.proposal_cost_model_gap_logit_scale <= 0.0:
             raise ValueError("proposal_cost_model_gap_logit_scale must be > 0.")
@@ -285,6 +336,7 @@ def _load_decode_config(data: dict) -> DecodeConfig:
         proposal_cost_model_controller=bool(
             raw.get("proposal_cost_model_controller", False)
         ),
+        proposal_cost_model_mode=str(raw.get("proposal_cost_model_mode", "step")),
         proposal_cost_model_draft_append_ms=_load_optional_float(
             raw,
             key="proposal_cost_model_draft_append_ms",
@@ -292,6 +344,19 @@ def _load_decode_config(data: dict) -> DecodeConfig:
         proposal_cost_model_future_token_value_ms=_load_optional_float(
             raw,
             key="proposal_cost_model_future_token_value_ms",
+        ),
+        proposal_cost_model_target_verify_ms=_load_optional_float(
+            raw,
+            key="proposal_cost_model_target_verify_ms",
+        ),
+        proposal_cost_model_target_verify_ms_by_proposal_length=_load_optional_float_list(
+            raw,
+            key="proposal_cost_model_target_verify_ms_by_proposal_length",
+        ),
+        proposal_cost_model_acceptance_calibration_path=_load_optional_str(
+            raw,
+            key="proposal_cost_model_acceptance_calibration_path",
+            default=None,
         ),
         proposal_cost_model_gap_logit_midpoint=float(
             raw.get("proposal_cost_model_gap_logit_midpoint", 1.0)
@@ -355,7 +420,7 @@ def _load_optional_bool(data: dict, *, key: str) -> bool | None:
     return value
 
 
-def _load_optional_str(data: dict, *, key: str, default: str) -> str | None:
+def _load_optional_str(data: dict, *, key: str, default: str | None) -> str | None:
     if key not in data:
         return default
     value = data[key]
@@ -399,3 +464,17 @@ def _load_optional_float(data: dict, *, key: str) -> float | None:
     if not isinstance(value, (int, float)):
         raise ValueError(f"`{key}` must be a float or null.")
     return float(value)
+
+
+def _load_optional_float_list(data: dict, *, key: str) -> list[float] | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError(f"`{key}` must be a list of floats or null.")
+    resolved: list[float] = []
+    for item in value:
+        if not isinstance(item, (int, float)):
+            raise ValueError(f"`{key}` must contain only floats.")
+        resolved.append(float(item))
+    return resolved

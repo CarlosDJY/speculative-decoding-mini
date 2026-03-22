@@ -13,6 +13,10 @@ from typing import Literal
 
 import torch
 
+from .acceptance import (
+    GapAcceptanceCalibrationBuilder,
+    resolve_draft_layer_variant_label,
+)
 from .adapters.hf import HFModelAdapter
 from .autoregressive import generate_autoregressive_result, resolve_target_only_reference_kernel
 from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
@@ -61,11 +65,21 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "proposal_logit_gap_threshold": config.decode.proposal_logit_gap_threshold,
         "proposal_logit_gap_start_step": config.decode.proposal_logit_gap_start_step,
         "proposal_cost_model_controller": config.decode.proposal_cost_model_controller,
+        "proposal_cost_model_mode": config.decode.proposal_cost_model_mode,
         "proposal_cost_model_draft_append_ms": (
             config.decode.proposal_cost_model_draft_append_ms
         ),
         "proposal_cost_model_future_token_value_ms": (
             config.decode.proposal_cost_model_future_token_value_ms
+        ),
+        "proposal_cost_model_target_verify_ms": (
+            config.decode.proposal_cost_model_target_verify_ms
+        ),
+        "proposal_cost_model_target_verify_ms_by_proposal_length": (
+            config.decode.proposal_cost_model_target_verify_ms_by_proposal_length
+        ),
+        "proposal_cost_model_acceptance_calibration_path": (
+            config.decode.proposal_cost_model_acceptance_calibration_path
         ),
         "proposal_cost_model_gap_logit_midpoint": (
             config.decode.proposal_cost_model_gap_logit_midpoint
@@ -1112,6 +1126,134 @@ def analyze_transformers_round_traces_config(
         payload,
         output_dir=output_dir,
         filename_prefix="round_trace_analysis",
+    )
+    return payload, output_path
+
+
+def calibrate_transformers_acceptance_model_config(
+    config: TransformersRunConfig,
+    *,
+    max_decoder_layers: list[int] | None = None,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    gap_bin_width: float = 0.5,
+    max_gap: float = 8.0,
+    smoothing_alpha: float = 2.0,
+    min_bin_samples: int = 4,
+    min_step_samples: int = 4,
+    low_accept_max_accepted_tokens: int = 1,
+    output_dir: str | Path = "outputs/analysis",
+) -> tuple[dict, Path]:
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+
+    draft_variants = (
+        {"base_draft": config.draft_model}
+        if not max_decoder_layers
+        else _build_draft_layer_sweep_variant_model_configs(
+            config.draft_model,
+            max_decoder_layers=_normalize_positive_int_values(
+                max_decoder_layers,
+                value_label="layers",
+            ),
+        )
+    )
+    started = time.perf_counter()
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=gap_bin_width,
+        max_gap=max_gap,
+        smoothing_alpha=smoothing_alpha,
+        min_bin_samples=min_bin_samples,
+        min_step_samples=min_step_samples,
+        low_accept_max_accepted_tokens=low_accept_max_accepted_tokens,
+    )
+    collection_summary: dict[str, dict[str, object]] = {}
+
+    try:
+        for variant_name, draft_model_config in draft_variants.items():
+            draft = HFModelAdapter.from_pretrained(draft_model_config)
+            layer_variant_label = resolve_draft_layer_variant_label(draft)
+            decoder = SpeculativeDecoder(
+                draft,
+                target,
+                decode_config=config.decode,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            )
+            variant_results: list[GenerationResult] = []
+            try:
+                for _ in range(warmup_runs):
+                    _synchronize_cuda()
+                    decoder.generate(prompt_ids, collect_traces=False)
+                    _synchronize_cuda()
+                for _ in range(repeat_runs):
+                    _synchronize_cuda()
+                    result = decoder.generate(prompt_ids, collect_traces=True)
+                    _synchronize_cuda()
+                    variant_results.append(result)
+                    builder.add_generation_result(
+                        result,
+                        layer_variant_label=layer_variant_label,
+                    )
+            finally:
+                _release_models(draft)
+
+            total_rounds = sum(len(result.round_traces) for result in variant_results)
+            speculative_rounds = sum(
+                sum(trace.round_mode == "speculative" for trace in result.round_traces)
+                for result in variant_results
+            )
+            verified_gap_examples = sum(
+                sum(len(trace.acceptance_probabilities) for trace in result.round_traces)
+                for result in variant_results
+            )
+            collection_summary[variant_name] = {
+                "layer_variant_label": layer_variant_label,
+                "max_decoder_layers": draft_model_config.max_decoder_layers,
+                "run_count": repeat_runs,
+                "round_count": total_rounds,
+                "speculative_round_count": speculative_rounds,
+                "verified_gap_example_count": verified_gap_examples,
+                "acceptance_rate_mean": round(
+                    _mean(result.metrics.acceptance_rate for result in variant_results),
+                    6,
+                ),
+                "draft_model_calls_mean": _rounded_mean(
+                    result.metrics.draft_model_calls for result in variant_results
+                ),
+                "target_model_calls_mean": _rounded_mean(
+                    result.metrics.target_model_calls for result in variant_results
+                ),
+            }
+    finally:
+        _release_models(target)
+
+    calibration_payload = builder.build_payload()
+    payload = {
+        "config": {
+            "runtime": config.runtime,
+            "prompt": config.prompt,
+            "prompt_length_tokens": len(prompt_ids),
+            **_shared_generation_config_payload(config),
+            "warmup_runs": warmup_runs,
+            "repeat_runs": repeat_runs,
+            "draft_model": config.draft_model.model_name,
+            "target_model": config.target_model.model_name,
+            "analysis_style": "acceptance_calibration_from_round_traces",
+        },
+        "model_load_sec": round(model_load_sec, 6),
+        "draft_variants": collection_summary,
+        "calibration": calibration_payload,
+    }
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="acceptance_calibration",
     )
     return payload, output_path
 

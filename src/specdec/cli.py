@@ -22,6 +22,7 @@ from .benchmarking import (
     benchmark_transformers_gamma_sweep_config,
     benchmark_transformers_logit_gap_compare_config,
     benchmark_transformers_round_gating_compare_config,
+    calibrate_transformers_acceptance_model_config,
     profile_transformers_config,
 )
 from .config import (
@@ -685,6 +686,106 @@ def analyze_round_traces_config(
     console.print(summary)
     console.print(candidate_table)
     console.print(f"Saved analysis JSON to: {output_path}")
+    console.print_json(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("calibrate-acceptance-config")
+def calibrate_acceptance_config(
+    config: Annotated[Path, typer.Option(help="YAML config file to analyze.")],
+    max_decoder_layers: Annotated[
+        list[int] | None,
+        typer.Option(
+            help=(
+                "Optional cropped draft variants to include alongside the base draft. "
+                "Repeat the option to pass multiple values."
+            )
+        ),
+    ] = None,
+    warmup_runs: Annotated[
+        int,
+        typer.Option(help="Warmup runs per draft variant before collecting traces."),
+    ] = 1,
+    repeat_runs: Annotated[
+        int,
+        typer.Option(help="Collected speculative runs per draft variant."),
+    ] = 3,
+    gap_bin_width: Annotated[
+        float,
+        typer.Option(help="Gap bin width used by the acceptance calibration artifact."),
+    ] = 0.5,
+    max_gap: Annotated[
+        float,
+        typer.Option(help="Maximum clamped logit-gap value stored in the artifact."),
+    ] = 8.0,
+    smoothing_alpha: Annotated[
+        float,
+        typer.Option(help="Laplace-style smoothing coefficient for calibration counts."),
+    ] = 2.0,
+    min_bin_samples: Annotated[
+        int,
+        typer.Option(help="Minimum samples before a gap bin is trusted directly."),
+    ] = 4,
+    min_step_samples: Annotated[
+        int,
+        typer.Option(help="Minimum samples before a step-level prior is trusted directly."),
+    ] = 4,
+    low_accept_max_accepted_tokens: Annotated[
+        int,
+        typer.Option(help="Accepted-token cutoff used when naming low-accept round states."),
+    ] = 1,
+    output_dir: Annotated[Path, typer.Option(help="Directory for analysis JSON output.")] = Path(
+        "outputs/analysis"
+    ),
+) -> None:
+    parsed = load_transformers_run_config(config)
+    payload, output_path = calibrate_transformers_acceptance_model_config(
+        parsed,
+        max_decoder_layers=max_decoder_layers,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        gap_bin_width=gap_bin_width,
+        max_gap=max_gap,
+        smoothing_alpha=smoothing_alpha,
+        min_bin_samples=min_bin_samples,
+        min_step_samples=min_step_samples,
+        low_accept_max_accepted_tokens=low_accept_max_accepted_tokens,
+        output_dir=output_dir,
+    )
+
+    summary = Table(title="Acceptance Calibration Summary")
+    summary.add_column("Variant")
+    summary.add_column("Layer Label")
+    summary.add_column("Runs")
+    summary.add_column("Spec Rounds")
+    summary.add_column("Gap Examples")
+    summary.add_column("Acceptance")
+    for variant_name, variant_summary in payload["draft_variants"].items():
+        summary.add_row(
+            variant_name,
+            str(variant_summary["layer_variant_label"]),
+            str(variant_summary["run_count"]),
+            str(variant_summary["speculative_round_count"]),
+            str(variant_summary["verified_gap_example_count"]),
+            f'{variant_summary["acceptance_rate_mean"]:.2%}',
+        )
+
+    metadata = payload["calibration"]["metadata"]
+    metadata_table = Table(title="Calibration Metadata")
+    metadata_table.add_column("Field")
+    metadata_table.add_column("Value")
+    metadata_table.add_row("Gap Bin Width", str(metadata["gap_bin_width"]))
+    metadata_table.add_row("Max Gap", str(metadata["max_gap"]))
+    metadata_table.add_row("Smoothing Alpha", str(metadata["smoothing_alpha"]))
+    metadata_table.add_row("Min Bin Samples", str(metadata["min_bin_samples"]))
+    metadata_table.add_row("Min Step Samples", str(metadata["min_step_samples"]))
+    metadata_table.add_row(
+        "Low-Accept Cutoff",
+        str(metadata["low_accept_max_accepted_tokens"]),
+    )
+
+    console.print(summary)
+    console.print(metadata_table)
+    console.print(f"Saved calibration JSON to: {output_path}")
     console.print_json(json.dumps(payload, ensure_ascii=False))
 
 

@@ -1,0 +1,154 @@
+from specdec.acceptance import (
+    GapAcceptanceCalibrationBuilder,
+    build_acceptance_context_lookup_order,
+    resolve_next_round_proposal_state_label,
+)
+from specdec.schemas import DecodingMetrics, GenerationResult, RoundTrace
+
+
+def test_acceptance_context_lookup_order_prefers_exact_then_variant_then_state() -> None:
+    assert build_acceptance_context_lookup_order(
+        layer_variant_label="layers_8",
+        previous_round_state_label="after_low_accept",
+    ) == [
+        "layer_variant=layers_8|previous_round_state=after_low_accept",
+        "layer_variant=layers_8",
+        "previous_round_state=after_low_accept",
+        "default",
+    ]
+
+
+def test_gap_acceptance_calibration_model_falls_back_across_variant_and_state_contexts() -> None:
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(4):
+        builder.add_example(
+            gap=6.0,
+            accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        builder.add_example(
+            gap=0.2,
+            accepted=False,
+            layer_variant_label="layers_8",
+            previous_round_state_label="after_low_accept",
+            step_index=1,
+        )
+
+    model = builder.build_model()
+
+    variant_fallback_probability = model.estimate_accept_probability(
+        gap=6.0,
+        layer_variant_label="base",
+        previous_round_state_label="after_low_accept",
+        step_index=1,
+    )
+    round_state_fallback_probability = model.estimate_accept_probability(
+        gap=0.2,
+        layer_variant_label="layers_16",
+        previous_round_state_label="after_low_accept",
+        step_index=1,
+    )
+
+    assert variant_fallback_probability > 0.75
+    assert round_state_fallback_probability < 0.25
+    assert (
+        model.prior_accept_probability(
+            layer_variant_label="base",
+            previous_round_state_label="after_low_accept",
+            step_index=1,
+        )
+        > 0.75
+    )
+
+
+def test_gap_acceptance_calibration_builder_reads_round_trace_states() -> None:
+    result = GenerationResult(
+        prompt_token_ids=[1],
+        generated_token_ids=[2, 3],
+        full_token_ids=[1, 2, 3],
+        text="demo",
+        round_traces=[
+            RoundTrace(
+                round_index=0,
+                draft_token_ids=[2, 3],
+                draft_token_probabilities=[1.0, 1.0],
+                draft_token_logit_gaps=[5.0, 0.5],
+                proposal_round_state="start",
+                acceptance_probabilities=[1.0, 0.0],
+                accepted_token_ids=[2],
+                rejection_index=1,
+                correction_token_id=3,
+            )
+        ],
+        metrics=DecodingMetrics(
+            draft_model_calls=2,
+            target_model_calls=2,
+            drafted_tokens=2,
+            accepted_tokens=1,
+            corrected_tokens=1,
+            extra_target_tokens=0,
+            emitted_tokens=2,
+            stopped_by_eos=False,
+        ),
+    )
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+
+    builder.add_generation_result(result, layer_variant_label="base")
+    model = builder.build_model()
+
+    assert (
+        model.estimate_accept_probability(
+            gap=5.0,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        > 0.7
+    )
+    assert (
+        model.estimate_accept_probability(
+            gap=0.5,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=2,
+        )
+        < 0.3
+    )
+
+
+def test_resolve_next_round_proposal_state_label_matches_round_outcomes() -> None:
+    assert resolve_next_round_proposal_state_label(
+        round_mode="speculative",
+        accepted_count=2,
+        draft_token_count=2,
+        correction_token_id=None,
+        low_accept_max_accepted_tokens=1,
+    ) == "after_full_accept"
+    assert resolve_next_round_proposal_state_label(
+        round_mode="speculative",
+        accepted_count=0,
+        draft_token_count=2,
+        correction_token_id=7,
+        low_accept_max_accepted_tokens=1,
+    ) == "after_zero_accept"
+    assert resolve_next_round_proposal_state_label(
+        round_mode="single_step",
+        accepted_count=1,
+        draft_token_count=1,
+        correction_token_id=None,
+        low_accept_max_accepted_tokens=1,
+    ) == "after_single_step"

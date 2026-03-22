@@ -290,8 +290,11 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
         decode=DecodeConfig(
             gamma=2,
             proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
             proposal_cost_model_draft_append_ms=27.4,
             proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
             proposal_cost_model_gap_logit_midpoint=1.25,
             proposal_cost_model_gap_logit_scale=1.5,
             proposal_cost_model_margin_ms=2.0,
@@ -308,8 +311,14 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
     payload = _shared_generation_config_payload(config)
 
     assert payload["proposal_cost_model_controller"] is True
+    assert payload["proposal_cost_model_mode"] == "round"
     assert payload["proposal_cost_model_draft_append_ms"] == 27.4
     assert payload["proposal_cost_model_future_token_value_ms"] == 50.9
+    assert payload["proposal_cost_model_target_verify_ms_by_proposal_length"] == [18.4, 24.0]
+    assert (
+        payload["proposal_cost_model_acceptance_calibration_path"]
+        == "outputs/analysis/demo.json"
+    )
     assert payload["proposal_cost_model_gap_logit_midpoint"] == 1.25
     assert payload["proposal_cost_model_gap_logit_scale"] == 1.5
     assert payload["proposal_cost_model_margin_ms"] == 2.0

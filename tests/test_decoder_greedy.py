@@ -1,7 +1,9 @@
+import json
 from dataclasses import dataclass
 
 import pytest
 
+from specdec.acceptance import GapAcceptanceCalibrationBuilder
 from specdec.adapters.toy import BigramModelAdapter, BigramModelSession
 from specdec.autoregressive import generate_autoregressive
 from specdec.config import DecodeConfig, SamplingConfig
@@ -489,6 +491,103 @@ def test_cost_model_proposal_controller_can_stop_early_when_expected_value_is_lo
         for decision in trace.draft_token_cost_model_continue_decisions
     )
     assert cost_model_result.metrics.draft_model_calls < baseline_result.metrics.draft_model_calls
+
+
+def test_round_level_cost_model_controller_can_stop_when_future_acceptance_prior_is_bad(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(4):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        builder.add_example(
+            gap=8.0,
+            accepted=False,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="start",
+            step_index=2,
+        )
+    calibration_path = tmp_path / "acceptance.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert all(len(trace.draft_token_ids) == 1 for trace in result.round_traces)
+    assert any(
+        decision is False
+        for trace in result.round_traces
+        for decision in trace.draft_token_cost_model_continue_decisions
+    )
+    assert any(
+        context_key == "layer_variant=draft-identical-batched-count|previous_round_state=start"
+        for trace in result.round_traces
+        for context_key in trace.draft_token_cost_model_acceptance_context_keys
+        if context_key is not None
+    )
+
+
+def test_round_trace_records_round_state_transitions_for_next_round() -> None:
+    draft, target = _build_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+
+    assert result.round_traces[0].proposal_round_state == "start"
+    assert result.round_traces[0].next_round_proposal_state == "after_low_accept"
+    assert result.round_traces[1].proposal_round_state == "after_low_accept"
 
 
 def test_round_single_step_logit_gap_gating_preserves_correctness_and_marks_traces() -> None:

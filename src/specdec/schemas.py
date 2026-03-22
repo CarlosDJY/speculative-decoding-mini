@@ -11,6 +11,10 @@ class ProposalStep:
     estimated_accept_probability: float | None = None
     expected_continue_value_ms: float | None = None
     continued_by_cost_model: bool | None = None
+    cost_model_selected_total_length: int | None = None
+    cost_model_best_score_ms: float | None = None
+    cost_model_stop_score_ms: float | None = None
+    cost_model_acceptance_context_key: str | None = None
 
 
 @dataclass
@@ -28,8 +32,22 @@ class RoundTrace:
     draft_token_cost_model_continue_decisions: list[bool | None] = field(
         default_factory=list
     )
+    draft_token_cost_model_selected_total_lengths: list[int | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_best_scores_ms: list[float | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_stop_scores_ms: list[float | None] = field(
+        default_factory=list
+    )
+    draft_token_cost_model_acceptance_context_keys: list[str | None] = field(
+        default_factory=list
+    )
     round_mode: str = "speculative"
     gating_reason: str | None = None
+    proposal_round_state: str | None = None
+    next_round_proposal_state: str | None = None
     acceptance_probabilities: list[float] = field(default_factory=list)
     uniform_draws: list[float | None] = field(default_factory=list)
     accepted_token_ids: list[int] = field(default_factory=list)

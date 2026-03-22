@@ -275,6 +275,7 @@ class HFModelAdapter(ModelAdapter):
     cache_implementation: str
     max_cache_len: int | None
     compiled_forward: Any | None
+    max_decoder_layers: int | None = None
 
     @classmethod
     @profiled("hf.adapter.from_pretrained", synchronize_cuda=True)
@@ -315,6 +316,7 @@ class HFModelAdapter(ModelAdapter):
             cache_implementation=config.cache_implementation,
             max_cache_len=max_cache_len,
             compiled_forward=_build_compiled_forward(model=model, config=config),
+            max_decoder_layers=config.max_decoder_layers,
         )
 
     @property

@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
+from .acceptance import (
+    GapAcceptanceCalibrationModel,
+    build_acceptance_context_lookup_order,
+    resolve_draft_layer_variant_label,
+    resolve_next_round_proposal_state_label,
+    resolve_previous_round_state_label_from_summary,
+)
 from .adapters.base import ModelAdapter, ModelSession, ensure_tokenizer_compatible
 from .adapters.hf import HFModelAdapter
 from .config import DecodeConfig, SamplingConfig
@@ -14,6 +23,16 @@ from .metrics import MetricsTracker
 from .profiling import profile_block, profiled
 from .sampling import Sampler, correction_distribution
 from .schemas import GenerationResult, ProposalStep, RoundTrace
+
+
+@dataclass(frozen=True)
+class _RoundCostModelPlan:
+    selected_total_length: int
+    best_score_ms: float
+    stop_score_ms: float
+    score_improvement_ms: float
+    selected_accept_probability: float
+    acceptance_context_key: str | None
 
 
 class SpeculativeDecoder:
@@ -32,6 +51,8 @@ class SpeculativeDecoder:
         self.decode_config = decode_config
         self.sampling_config = sampling_config
         self.sampler = Sampler(sampling_config, seed=seed)
+        self._draft_layer_variant_label = resolve_draft_layer_variant_label(draft_model)
+        self._acceptance_calibration_model: GapAcceptanceCalibrationModel | None = None
         if (
             self.decode_config.proposal_logit_gap_threshold is not None
             and self.sampling_config.strategy != "greedy"
@@ -46,6 +67,21 @@ class SpeculativeDecoder:
             raise ValueError(
                 "decode.proposal_cost_model_controller currently supports only greedy "
                 "sampling."
+            )
+        if (
+            self._uses_round_level_cost_model_controller()
+            and self.decode_config.proposal_cost_model_acceptance_calibration_path is None
+        ):
+            raise ValueError(
+                "decode.proposal_cost_model_mode='round' requires an acceptance "
+                "calibration path."
+            )
+        if self._uses_round_level_cost_model_controller():
+            calibration_path = Path(
+                self.decode_config.proposal_cost_model_acceptance_calibration_path
+            )
+            self._acceptance_calibration_model = GapAcceptanceCalibrationModel.load(
+                calibration_path
             )
         if (
             self.decode_config.round_single_step_logit_gap_threshold is not None
@@ -103,6 +139,9 @@ class SpeculativeDecoder:
         single_step_cooldown_reason: str | None = None
         consecutive_zero_accept_rounds = 0
         consecutive_low_accept_rounds = 0
+        previous_round_mode: str | None = None
+        previous_round_accepted_count: int | None = None
+        previous_round_had_rejection: bool | None = None
         draft_session = self.draft_model.start_session(full_ids)
         target_session = self.target_model.start_session(full_ids)
         metrics.record_draft_call()
@@ -140,6 +179,12 @@ class SpeculativeDecoder:
                 1 if round_mode == "single_step" else min(current_round_gamma, remaining)
             )
             allow_extra_target_token = round_mode != "single_step"
+            previous_round_state_label = resolve_previous_round_state_label_from_summary(
+                previous_round_mode=previous_round_mode,
+                previous_round_accepted_count=previous_round_accepted_count,
+                previous_round_had_rejection=previous_round_had_rejection,
+                low_accept_max_accepted_tokens=self._proposal_cost_model_low_accept_max(),
+            )
             (
                 proposal_steps,
                 proposal_distributions,
@@ -148,6 +193,8 @@ class SpeculativeDecoder:
             ) = self._propose(
                 draft_session=draft_session,
                 proposal_length=proposal_length,
+                remaining_generation_budget=remaining,
+                previous_round_state_label=previous_round_state_label,
                 collect_traces=collect_traces,
                 metrics=metrics,
             )
@@ -158,6 +205,7 @@ class SpeculativeDecoder:
                 collect_traces=collect_traces,
                 round_mode=round_mode,
                 gating_reason=gating_reason,
+                proposal_round_state=previous_round_state_label,
             )
 
             target_round_logits: list[torch.Tensor] | None = None
@@ -405,7 +453,17 @@ class SpeculativeDecoder:
                     )
 
             if trace is not None:
+                trace.next_round_proposal_state = resolve_next_round_proposal_state_label(
+                    round_mode=round_mode,
+                    accepted_count=accepted_count,
+                    draft_token_count=len(proposal_steps),
+                    correction_token_id=trace.correction_token_id,
+                    low_accept_max_accepted_tokens=self._proposal_cost_model_low_accept_max(),
+                )
                 traces.append(trace)
+            previous_round_mode = round_mode
+            previous_round_accepted_count = accepted_count
+            previous_round_had_rejection = not all_accepted
             if round_mode == "speculative":
                 if not all_accepted and accepted_count == 0:
                     consecutive_zero_accept_rounds += 1
@@ -455,6 +513,8 @@ class SpeculativeDecoder:
         self,
         draft_session: ModelSession,
         proposal_length: int,
+        remaining_generation_budget: int,
+        previous_round_state_label: str,
         collect_traces: bool,
         metrics: MetricsTracker,
     ) -> tuple[list[ProposalStep], list[torch.Tensor] | None, ModelSession, list[torch.Tensor]]:
@@ -466,12 +526,17 @@ class SpeculativeDecoder:
         logits_history = [proposal_session.current_logits]
         compute_greedy_probability = collect_traces
         cumulative_survival_probability = 1.0
+        observed_proposal_logit_gaps: list[float] = []
         for step_index in range(proposal_length):
             is_last_proposal_token = step_index == proposal_length - 1
             proposal_logit_gap: float | None = None
             estimated_accept_probability: float | None = None
             expected_continue_value_ms: float | None = None
             continued_by_cost_model: bool | None = None
+            cost_model_selected_total_length: int | None = None
+            cost_model_best_score_ms: float | None = None
+            cost_model_stop_score_ms: float | None = None
+            cost_model_acceptance_context_key: str | None = None
             if self._uses_deterministic_greedy_verify():
                 if self._should_compute_greedy_proposal_logit_gap(
                     step_index=step_index,
@@ -497,7 +562,36 @@ class SpeculativeDecoder:
                 )
                 token_id = self.sampler.sample_token(distribution)
                 token_probability = float(distribution[token_id].item())
-            if self._uses_cost_model_proposal_controller() and proposal_logit_gap is not None:
+            if proposal_logit_gap is not None:
+                observed_proposal_logit_gaps.append(proposal_logit_gap)
+            if self._uses_round_level_cost_model_controller() and proposal_logit_gap is not None:
+                round_plan = self._select_round_level_cost_model_plan(
+                    observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                    proposal_length_cap=proposal_length,
+                    remaining_generation_budget=remaining_generation_budget,
+                    previous_round_state_label=previous_round_state_label,
+                )
+                estimated_accept_probability = round_plan.selected_accept_probability
+                cost_model_acceptance_context_key = round_plan.acceptance_context_key
+                cost_model_selected_total_length = round_plan.selected_total_length
+                cost_model_best_score_ms = round(
+                    round_plan.best_score_ms,
+                    6,
+                )
+                cost_model_stop_score_ms = round(
+                    round_plan.stop_score_ms,
+                    6,
+                )
+                expected_continue_value_ms = round(
+                    round_plan.score_improvement_ms,
+                    6,
+                )
+                continued_by_cost_model = (
+                    round_plan.selected_total_length > len(observed_proposal_logit_gaps)
+                    and round_plan.score_improvement_ms
+                    >= self.decode_config.proposal_cost_model_margin_ms
+                )
+            elif self._uses_step_level_cost_model_controller() and proposal_logit_gap is not None:
                 (
                     continued_by_cost_model,
                     estimated_accept_probability,
@@ -515,6 +609,10 @@ class SpeculativeDecoder:
                     estimated_accept_probability=estimated_accept_probability,
                     expected_continue_value_ms=expected_continue_value_ms,
                     continued_by_cost_model=continued_by_cost_model,
+                    cost_model_selected_total_length=cost_model_selected_total_length,
+                    cost_model_best_score_ms=cost_model_best_score_ms,
+                    cost_model_stop_score_ms=cost_model_stop_score_ms,
+                    cost_model_acceptance_context_key=cost_model_acceptance_context_key,
                 )
             )
             if distributions is not None:
@@ -526,7 +624,10 @@ class SpeculativeDecoder:
                 or self._should_stop_greedy_proposal_early(proposal_logit_gap=proposal_logit_gap)
             ):
                 break
-            if estimated_accept_probability is not None:
+            if (
+                estimated_accept_probability is not None
+                and self._uses_step_level_cost_model_controller()
+            ):
                 cumulative_survival_probability *= estimated_accept_probability
             with forward_breakdown_scope("draft.proposal_append_token"):
                 logits_after_append = proposal_session.append_token(token_id)
@@ -628,6 +729,7 @@ class SpeculativeDecoder:
         collect_traces: bool,
         round_mode: str,
         gating_reason: str | None,
+        proposal_round_state: str | None,
     ) -> RoundTrace | None:
         if not collect_traces:
             return None
@@ -645,8 +747,21 @@ class SpeculativeDecoder:
             draft_token_cost_model_continue_decisions=[
                 step.continued_by_cost_model for step in proposal_steps
             ],
+            draft_token_cost_model_selected_total_lengths=[
+                step.cost_model_selected_total_length for step in proposal_steps
+            ],
+            draft_token_cost_model_best_scores_ms=[
+                step.cost_model_best_score_ms for step in proposal_steps
+            ],
+            draft_token_cost_model_stop_scores_ms=[
+                step.cost_model_stop_score_ms for step in proposal_steps
+            ],
+            draft_token_cost_model_acceptance_context_keys=[
+                step.cost_model_acceptance_context_key for step in proposal_steps
+            ],
             round_mode=round_mode,
             gating_reason=gating_reason,
+            proposal_round_state=proposal_round_state,
         )
 
     def _is_eos(self, token_id: int) -> bool:
@@ -660,6 +775,21 @@ class SpeculativeDecoder:
 
     def _uses_cost_model_proposal_controller(self) -> bool:
         return bool(self.decode_config.proposal_cost_model_controller)
+
+    def _uses_step_level_cost_model_controller(self) -> bool:
+        return self._uses_cost_model_proposal_controller() and (
+            self.decode_config.proposal_cost_model_mode == "step"
+        )
+
+    def _uses_round_level_cost_model_controller(self) -> bool:
+        return self._uses_cost_model_proposal_controller() and (
+            self.decode_config.proposal_cost_model_mode == "round"
+        )
+
+    def _proposal_cost_model_low_accept_max(self) -> int:
+        if self._acceptance_calibration_model is None:
+            return 1
+        return self._acceptance_calibration_model.low_accept_max_accepted_tokens
 
     def _greedy_token_id_from_logits(self, logits: torch.Tensor) -> int:
         return int(torch.argmax(logits).item())
@@ -701,7 +831,43 @@ class SpeculativeDecoder:
         self,
         *,
         proposal_logit_gap: float,
+        previous_round_state_label: str | None = None,
+        step_index: int | None = None,
     ) -> float:
+        probability, _ = self._estimate_cost_model_accept_probability_and_context_from_logit_gap(
+            proposal_logit_gap=proposal_logit_gap,
+            previous_round_state_label=previous_round_state_label,
+            step_index=step_index,
+        )
+        return probability
+
+    def _estimate_cost_model_accept_probability_and_context_from_logit_gap(
+        self,
+        *,
+        proposal_logit_gap: float,
+        previous_round_state_label: str | None = None,
+        step_index: int | None = None,
+    ) -> tuple[float, str | None]:
+        if self._uses_round_level_cost_model_controller():
+            if self._acceptance_calibration_model is None:
+                raise RuntimeError(
+                    "Round-level cost-model controller requires a loaded acceptance calibration."
+                )
+            if previous_round_state_label is None or step_index is None:
+                raise RuntimeError(
+                    "Round-level cost-model controller requires round-state and step-index inputs."
+                )
+            return (
+                self._acceptance_calibration_model.estimate_accept_probability(
+                    gap=proposal_logit_gap,
+                    layer_variant_label=self._draft_layer_variant_label,
+                    previous_round_state_label=previous_round_state_label,
+                    step_index=step_index,
+                ),
+                self._resolve_acceptance_context_key(
+                    previous_round_state_label=previous_round_state_label,
+                ),
+            )
         midpoint = self.decode_config.proposal_cost_model_gap_logit_midpoint
         scale = self.decode_config.proposal_cost_model_gap_logit_scale
         normalized_gap = (proposal_logit_gap - midpoint) / scale
@@ -711,7 +877,7 @@ class SpeculativeDecoder:
         else:
             exponent = math.exp(normalized_gap)
             probability = exponent / (1.0 + exponent)
-        return min(1.0, max(0.0, probability))
+        return min(1.0, max(0.0, probability)), None
 
     @profiled("decoder.cost_model_proposal_decision")
     def _should_continue_cost_model_proposal(
@@ -741,10 +907,149 @@ class SpeculativeDecoder:
         )
         return should_continue, estimated_accept_probability, expected_continue_value_ms
 
+    def _estimate_round_level_future_accept_probability(
+        self,
+        *,
+        previous_round_state_label: str,
+        step_index: int,
+    ) -> tuple[float, str | None]:
+        if self._acceptance_calibration_model is None:
+            raise RuntimeError(
+                "Round-level cost-model controller requires a loaded acceptance calibration."
+            )
+        return (
+            self._acceptance_calibration_model.prior_accept_probability(
+                layer_variant_label=self._draft_layer_variant_label,
+                previous_round_state_label=previous_round_state_label,
+                step_index=step_index,
+            ),
+            self._resolve_acceptance_context_key(
+                previous_round_state_label=previous_round_state_label,
+            ),
+        )
+
+    @profiled("decoder.round_level_cost_model_plan")
+    def _select_round_level_cost_model_plan(
+        self,
+        *,
+        observed_proposal_logit_gaps: Sequence[float],
+        proposal_length_cap: int,
+        remaining_generation_budget: int,
+        previous_round_state_label: str,
+    ) -> _RoundCostModelPlan:
+        observed_count = len(observed_proposal_logit_gaps)
+        if observed_count <= 0:
+            raise ValueError("Round-level cost model requires at least one observed proposal gap.")
+        draft_append_ms = self.decode_config.proposal_cost_model_draft_append_ms
+        future_token_value_ms = self.decode_config.proposal_cost_model_future_token_value_ms
+        if draft_append_ms is None or future_token_value_ms is None:
+            raise RuntimeError(
+                "Round-level cost-model controller is missing draft or token-value inputs."
+            )
+        observed_accept_probabilities: list[float] = []
+        acceptance_context_key: str | None = None
+        for step_offset, proposal_logit_gap in enumerate(observed_proposal_logit_gaps):
+            estimated_accept_probability, acceptance_context_key = (
+                self._estimate_cost_model_accept_probability_and_context_from_logit_gap(
+                    proposal_logit_gap=proposal_logit_gap,
+                    previous_round_state_label=previous_round_state_label,
+                    step_index=step_offset + 1,
+                )
+            )
+            observed_accept_probabilities.append(estimated_accept_probability)
+        candidate_scores: list[tuple[int, float]] = []
+        for total_length in range(observed_count, proposal_length_cap + 1):
+            accept_probabilities = list(observed_accept_probabilities)
+            for future_step_index in range(observed_count + 1, total_length + 1):
+                future_accept_probability, future_context_key = (
+                    self._estimate_round_level_future_accept_probability(
+                        previous_round_state_label=previous_round_state_label,
+                        step_index=future_step_index,
+                    )
+                )
+                accept_probabilities.append(future_accept_probability)
+                if acceptance_context_key is None:
+                    acceptance_context_key = future_context_key
+            expected_emitted_tokens = self._expected_round_emitted_tokens(
+                accept_probabilities=accept_probabilities,
+                total_length=total_length,
+                remaining_generation_budget=remaining_generation_budget,
+            )
+            future_draft_append_calls = max(0, total_length - observed_count)
+            expected_round_cost_ms = (
+                self._resolve_round_level_target_verify_ms(total_length)
+                + future_draft_append_calls * draft_append_ms
+            )
+            candidate_score_ms = (
+                expected_emitted_tokens * future_token_value_ms
+            ) - expected_round_cost_ms
+            candidate_scores.append((total_length, candidate_score_ms))
+        selected_total_length, best_score_ms = max(
+            candidate_scores,
+            key=lambda item: (item[1], -item[0]),
+        )
+        stop_score_ms = next(
+            score for total_length, score in candidate_scores if total_length == observed_count
+        )
+        return _RoundCostModelPlan(
+            selected_total_length=selected_total_length,
+            best_score_ms=best_score_ms,
+            stop_score_ms=stop_score_ms,
+            score_improvement_ms=(best_score_ms - stop_score_ms),
+            selected_accept_probability=observed_accept_probabilities[-1],
+            acceptance_context_key=acceptance_context_key,
+        )
+
+    def _expected_round_emitted_tokens(
+        self,
+        *,
+        accept_probabilities: Sequence[float],
+        total_length: int,
+        remaining_generation_budget: int,
+    ) -> float:
+        survival_probability = 1.0
+        expected_emitted_tokens = 0.0
+        for step_index, accept_probability in enumerate(accept_probabilities, start=1):
+            rejection_probability = survival_probability * (1.0 - accept_probability)
+            expected_emitted_tokens += rejection_probability * step_index
+            survival_probability *= accept_probability
+        extra_bonus = 1 if total_length < remaining_generation_budget else 0
+        expected_emitted_tokens += survival_probability * (total_length + extra_bonus)
+        return expected_emitted_tokens
+
+    def _resolve_round_level_target_verify_ms(self, proposal_length: int) -> float:
+        verify_ms_by_length = (
+            self.decode_config.proposal_cost_model_target_verify_ms_by_proposal_length
+        )
+        if verify_ms_by_length:
+            index = max(0, min(int(proposal_length) - 1, len(verify_ms_by_length) - 1))
+            return float(verify_ms_by_length[index])
+        verify_ms = self.decode_config.proposal_cost_model_target_verify_ms
+        if verify_ms is None:
+            raise RuntimeError(
+                "Round-level cost-model controller requires target verify cost inputs."
+            )
+        return float(verify_ms)
+
+    def _resolve_acceptance_context_key(
+        self,
+        *,
+        previous_round_state_label: str,
+    ) -> str | None:
+        if self._acceptance_calibration_model is None:
+            return None
+        for context_key in build_acceptance_context_lookup_order(
+            layer_variant_label=self._draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+        ):
+            if context_key in self._acceptance_calibration_model.contexts:
+                return context_key
+        return "default"
+
     def _should_stop_greedy_proposal_early(self, *, proposal_logit_gap: float | None) -> bool:
         if not self._uses_deterministic_greedy_verify():
             return False
-        if self._uses_cost_model_proposal_controller():
+        if self._uses_step_level_cost_model_controller():
             return False
         threshold = self.decode_config.proposal_logit_gap_threshold
         if threshold is None:
@@ -766,7 +1071,9 @@ class SpeculativeDecoder:
             and not self._uses_cost_model_proposal_controller()
         ):
             return False
-        if is_last_proposal_token:
+        if is_last_proposal_token and not self._uses_round_level_cost_model_controller():
+            return False
+        if is_last_proposal_token and self._uses_round_level_cost_model_controller():
             return False
         return (step_index + 1) >= self.decode_config.proposal_logit_gap_start_step
 
