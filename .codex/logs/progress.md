@@ -1040,3 +1040,37 @@
   - reduce draft single-token continuation count
   - or reduce its per-call cost
   - while preserving the now-better controller decisions
+
+## 2026-03-23: rejected `after_full_accept_margin_ms` follow-up
+
+- Prototyped an extra round-controller guardrail:
+  - `proposal_cost_model_after_full_accept_margin_ms`
+- Goal:
+  - after a fully accepted round, avoid continuing past the currently observed
+    accepted count unless the modeled continuation gain clears a minimum margin
+- Initial sweep artifact:
+  - `outputs/analysis/after_full_accept_margin_guardrail_20260323/after_full_accept_margin_guardrail_summary.json`
+- Stronger confirmation compare:
+  - `warmup_runs = 1`
+  - `repeat_runs = 7`
+  - artifact:
+    - `outputs/analysis/after_full_accept_margin_guardrail_confirm_20260323/benchmark_proposal_policy_compare_20260323_034347_988192.json`
+- Confirmation read-back:
+  - heuristic:
+    - `~1.9412 s`
+    - `29` target calls
+    - `41` draft calls
+  - `margin = 1.0 ms` controller:
+    - `~1.9737 s`
+    - `31` target calls
+    - `41` draft calls
+- Outcome:
+  - mean paired slowdown vs heuristic:
+    - `~32.5 ms`
+  - correctness stayed intact
+  - but extra target verify calls dominated the saved draft work
+- Decision:
+  - removed this experiment from the working tree
+  - did not create a maintained config for it
+  - kept the previously confirmed `fv42 + schedule3 + quality_weight 0.5`
+    controller as the active speculative baseline

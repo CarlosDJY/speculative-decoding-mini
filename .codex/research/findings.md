@@ -3068,3 +3068,53 @@
     `20.2 ms` on this compare
   - but target-only remains materially faster, so the remaining wall-clock gap is
     now more clearly a runtime-side problem than a controller-only problem
+
+## 2026-03-23: `after_full_accept_margin_ms` follow-up did not hold up
+
+- Tested an additional round-controller guardrail:
+  - `proposal_cost_model_after_full_accept_margin_ms`
+- Intended semantics:
+  - after an `after_full_accept` round state, only continue beyond the already
+    observed accepted count when the modeled score gain over stopping clears a
+    minimum margin
+- Why this was worth checking:
+  - runtime reprobe still shows draft single-token continuation is expensive
+  - trace inspection suggested many controller decisions were effectively a `1 vs 2`
+    choice right after a fully accepted round
+- First sweep looked only weakly promising at one point:
+  - artifact:
+    - `outputs/analysis/after_full_accept_margin_guardrail_20260323/after_full_accept_margin_guardrail_summary.json`
+  - best-looking point:
+    - `margin = 1.0 ms`
+- Stronger confirmation compare used the existing shared-process interleaved runner:
+  - `warmup_runs = 1`
+  - `repeat_runs = 7`
+  - artifact:
+    - `outputs/analysis/after_full_accept_margin_guardrail_confirm_20260323/benchmark_proposal_policy_compare_20260323_034347_988192.json`
+- Confirmed read-back:
+  - heuristic:
+    - `~1.9412 s`
+    - `29` target calls
+    - `41` draft calls
+  - controller with `after_full_accept_margin_ms = 1.0`:
+    - `~1.9737 s`
+    - `31` target calls
+    - `41` draft calls
+  - target-only:
+    - `~1.7068 s`
+- Paired-cycle delta for controller minus heuristic:
+  - mean:
+    - `+32.5 ms`
+  - median:
+    - `+71.2 ms`
+  - std:
+    - `~81.1 ms`
+- Interpretation:
+  - the guardrail does suppress some extra continuation
+  - but it does so by increasing target verify frequency
+  - the saved draft work is smaller than the extra target-side cost
+- Decision:
+  - do not promote this feature into the maintained controller line
+  - keep `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv42_schedule3_quality_0_5_20260323.yaml`
+    as the main speculative baseline
+  - keep this as a negative result for future controller design reference
