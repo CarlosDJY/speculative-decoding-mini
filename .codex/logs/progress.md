@@ -1346,3 +1346,34 @@
   - target verify frequency increased rather than decreased
   - so this is a real controller upgrade, but not yet the final answer to
     reducing target-side runtime
+
+## 2026-03-23: round-controller retrospective continuation document
+
+### Actions taken
+
+- Wrote a new continuation retrospective:
+  - `.codex/research/development_retrospective_20260323_round_controller_learning.md`
+- Added a task-specific documentation plan:
+  - `.codex/plans/development_retrospective_20260323_round_controller_doc_plan.md`
+
+### Scope of the new document
+
+- explains how the project moved from:
+  - heuristic proposal policy
+  - to calibrated round controller
+  - to learned binary controller
+  - to learned total-length round controller
+- summarizes:
+  - what was built
+  - how each stage was implemented
+  - which bugs were fixed
+  - which conclusions are now stable
+  - which performance questions are still open
+
+### Outcome
+
+- The retrospective chain now has a dedicated document for the 2026-03-22 /
+  2026-03-23 controller-learning phase.
+- Later study should be easier because the controller line is now separated from:
+  - the earlier correctness recovery phase
+  - the earlier runtime deep-dive phase
