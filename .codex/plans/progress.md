@@ -31,3 +31,32 @@
     - `Update findings with prompt-set compare results`
   - `95e5a96`
     - `Record validation for prompt-set compare iteration`
+
+### Prompt-set mismatch diagnosis and rerun
+
+- Diagnosed the four mismatch prompts with token-level diff and culprit
+  round-trace inspection.
+- Confirmed the compare runner is not the primary bug source.
+- Split the mismatch causes into two buckets:
+  - exact full-forward reference mismatch
+  - maintained decoder target-session drift
+- Wrote:
+  - `.codex/research/prompt_set_mismatch_diagnosis_20260323.md`
+  - `.codex/plans/prompt_set_mismatch_diagnosis_20260323.md`
+- Reran the real-model three-way prompt-set compare:
+  - artifact:
+    - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_rerun/benchmark_proposal_policy_prompt_set_compare_20260323_090212_368735.json`
+  - ranking:
+    - `gain_vs_stop`
+    - `runtime_aligned`
+    - `heuristic`
+  - correctness stayed at:
+    - `6 / 10` prompts matched
+- Fixed the CLI's Windows JSON-print encoding failure in:
+  - `src/specdec/cli.py`
+- Validation:
+  - `pytest -q`
+    - passed
+    - `161 passed`
+  - `ruff check src/specdec tests`
+    - passed

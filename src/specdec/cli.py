@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Annotated
@@ -71,6 +72,18 @@ def _parse_float_schedule_option(raw_value: str) -> list[float]:
     return values
 
 
+def _print_json_payload(payload: object) -> None:
+    unicode_json = json.dumps(payload, ensure_ascii=False)
+    stream_encoding = getattr(console.file, "encoding", None) or sys.stdout.encoding
+    if stream_encoding:
+        try:
+            unicode_json.encode(stream_encoding)
+        except UnicodeEncodeError:
+            print(json.dumps(payload, ensure_ascii=True))
+            return
+    console.print_json(unicode_json)
+
+
 @app.command("check-env")
 def check_env() -> None:
     payload = {
@@ -80,7 +93,7 @@ def check_env() -> None:
         "device_count": torch.cuda.device_count(),
         "device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     }
-    console.print_json(json.dumps(payload))
+    _print_json_payload(payload)
 
 
 @app.command("toy-demo")
@@ -336,7 +349,7 @@ def onnx_draft_spike(
     }
     console.print(micro_table)
     console.print(run_table)
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-config")
@@ -382,7 +395,7 @@ def benchmark_config(
 
     console.print(table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-gamma-sweep-config")
@@ -450,7 +463,7 @@ def benchmark_gamma_sweep_config(
 
     console.print(table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-logit-gap-compare-config")
@@ -554,7 +567,7 @@ def benchmark_logit_gap_compare_config(
     console.print(table)
     console.print(effect_table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-round-gating-compare-config")
@@ -644,7 +657,7 @@ def benchmark_round_gating_compare_config(
     console.print(table)
     console.print(effect_table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-proposal-policy-compare-config")
@@ -760,7 +773,7 @@ def benchmark_proposal_policy_compare_config(
     console.print(table)
     console.print(effect_table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-proposal-policy-prompt-set-compare-config")
@@ -894,7 +907,7 @@ def benchmark_proposal_policy_prompt_set_compare_config(
     console.print(ranking)
     console.print(correctness)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-proposal-policy-joint-search-config")
@@ -1009,7 +1022,7 @@ def benchmark_proposal_policy_joint_search_config(
     console.print(baseline_table)
     console.print(ranking_table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("analyze-round-traces-config")
@@ -1078,7 +1091,7 @@ def analyze_round_traces_config(
     console.print(summary)
     console.print(candidate_table)
     console.print(f"Saved analysis JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("calibrate-acceptance-config")
@@ -1178,7 +1191,7 @@ def calibrate_acceptance_config(
     console.print(summary)
     console.print(metadata_table)
     console.print(f"Saved calibration JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("fit-learned-round-controller-config")
@@ -1301,7 +1314,7 @@ def fit_learned_round_controller_config(
     console.print(summary)
     console.print(f"Saved fit report JSON to: {output_path}")
     console.print(f"Saved learned controller artifact to: {artifact_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("benchmark-draft-layer-sweep-config")
@@ -1376,7 +1389,7 @@ def benchmark_draft_layer_sweep_config(
 
     console.print(table)
     console.print(f"Saved benchmark JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("profile-config")
@@ -1421,7 +1434,7 @@ def profile_config(
         console.print(table)
 
     console.print(f"Saved profile JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("analyze-draft-verify-tradeoff-config")
@@ -1512,7 +1525,7 @@ def analyze_draft_verify_tradeoff_config(
     console.print(tradeoff_table)
 
     console.print(f"Saved draft verify tradeoff JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("probe-cache-config")
@@ -1558,7 +1571,7 @@ def probe_cache_config(
         )
 
     console.print(table)
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("probe-runtime-config")
@@ -1635,7 +1648,7 @@ def probe_runtime_config(
         console.print(table)
 
     console.print(f"Saved runtime probe JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("probe-target-verify-breakdown-config")
@@ -1702,7 +1715,7 @@ def probe_target_verify_breakdown_config(
     console.print(module_table)
 
     console.print(f"Saved target verify breakdown JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 @app.command("probe-session-breakdown-config")
@@ -1785,7 +1798,7 @@ def probe_session_breakdown_config(
         console.print(module_table)
 
     console.print(f"Saved session breakdown JSON to: {output_path}")
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 def main() -> None:
@@ -1825,7 +1838,7 @@ def _run_transformers_config(config: TransformersRunConfig) -> None:
             "tokens_per_target_call": result.metrics.tokens_per_target_call,
         },
     }
-    console.print_json(json.dumps(payload, ensure_ascii=False))
+    _print_json_payload(payload)
 
 
 def _measure_adapter_session_runtime(
