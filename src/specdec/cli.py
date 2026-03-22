@@ -23,6 +23,7 @@ from .benchmarking import (
     benchmark_transformers_logit_gap_compare_config,
     benchmark_transformers_proposal_policy_compare_configs,
     benchmark_transformers_proposal_policy_joint_search_configs,
+    benchmark_transformers_proposal_policy_prompt_set_compare_configs,
     benchmark_transformers_round_gating_compare_config,
     calibrate_transformers_acceptance_model_config,
     fit_transformers_learned_round_controller_config,
@@ -758,6 +759,140 @@ def benchmark_proposal_policy_compare_config(
 
     console.print(table)
     console.print(effect_table)
+    console.print(f"Saved benchmark JSON to: {output_path}")
+    console.print_json(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("benchmark-proposal-policy-prompt-set-compare-config")
+def benchmark_proposal_policy_prompt_set_compare_config(
+    heuristic_config: Annotated[Path, typer.Option(help="Heuristic YAML config file.")],
+    controller_config: Annotated[
+        list[Path],
+        typer.Option(help="One or more controller YAML config files."),
+    ],
+    prompt_file: Annotated[
+        Path,
+        typer.Option(help="UTF-8 text file containing one prompt per line."),
+    ],
+    variant_name: Annotated[
+        list[str] | None,
+        typer.Option(
+            help=(
+                "Optional display names for controller configs. "
+                "When omitted, each config stem is used."
+            )
+        ),
+    ] = None,
+    warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per prompt.")] = 1,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per prompt.")] = 3,
+    output_dir: Annotated[
+        Path,
+        typer.Option(help="Directory for benchmark JSON output."),
+    ] = Path("outputs/analysis/proposal_policy_prompt_set_compare"),
+) -> None:
+    if not controller_config:
+        raise typer.BadParameter("Provide at least one --controller-config.")
+    if variant_name is not None and len(variant_name) != len(controller_config):
+        raise typer.BadParameter(
+            "--variant-name count must match --controller-config count."
+        )
+
+    resolved_variant_names = (
+        variant_name if variant_name else [path.stem for path in controller_config]
+    )
+    if len(set(resolved_variant_names)) != len(resolved_variant_names):
+        raise typer.BadParameter("Variant names must be unique.")
+
+    prompts = [
+        line.strip()
+        for line in prompt_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not prompts:
+        raise typer.BadParameter("Prompt file must contain at least one non-empty line.")
+
+    heuristic = load_transformers_run_config(heuristic_config)
+    controller_variants = {
+        name: load_transformers_run_config(path)
+        for name, path in zip(
+            resolved_variant_names,
+            controller_config,
+            strict=True,
+        )
+    }
+    payload, output_path = benchmark_transformers_proposal_policy_prompt_set_compare_configs(
+        heuristic,
+        controller_variants,
+        prompts=prompts,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        output_dir=output_dir,
+    )
+
+    summary = Table(title="Proposal-Policy Prompt-Set Compare Summary")
+    summary.add_column("Scenario")
+    summary.add_column("Wall Time (s)")
+    summary.add_column("Tokens/s")
+    summary.add_column("Target Calls")
+    summary.add_column("Draft Calls")
+    summary.add_column("Acceptance")
+    summary.add_column("Tok/Target Call")
+
+    target_only = payload["target_only"]
+    summary.add_row(
+        "target_only",
+        f'{target_only["wall_time_sec"]:.3f}',
+        f'{target_only["tokens_per_sec"]:.3f}',
+        str(target_only["target_model_calls"]),
+        str(target_only["draft_model_calls"]),
+        "N/A",
+        f'{target_only["tokens_per_target_call"]:.3f}',
+    )
+    for variant_name_text, run in payload["speculative_by_variant"].items():
+        acceptance = "N/A" if run["acceptance_rate"] is None else f'{run["acceptance_rate"]:.2%}'
+        summary.add_row(
+            variant_name_text,
+            f'{run["wall_time_sec"]:.3f}',
+            f'{run["tokens_per_sec"]:.3f}',
+            str(run["target_model_calls"]),
+            str(run["draft_model_calls"]),
+            acceptance,
+            f'{run["tokens_per_target_call"]:.3f}',
+        )
+
+    ranking = Table(title="Variant Ranking By Aggregate Wall Time")
+    ranking.add_column("Rank")
+    ranking.add_column("Variant")
+    ranking.add_column("Wall Time (s)")
+    ranking.add_column("Tok/s")
+    ranking.add_column("Saved vs Heuristic (s)")
+    for row in payload["ranked_variants_by_wall_time_sec"]:
+        ranking.add_row(
+            str(row["rank_by_wall_time_sec"]),
+            str(row["variant_name"]),
+            f'{row["wall_time_sec"]:.3f}',
+            f'{row["tokens_per_sec"]:.3f}',
+            f'{row["wall_time_sec_saved_vs_heuristic"]:.6f}',
+        )
+
+    correctness = Table(title="Prompt-Set Correctness")
+    correctness.add_column("Variant")
+    correctness.add_column("Prompts")
+    correctness.add_column("Token IDs")
+    correctness.add_column("Generated Text")
+    correctness.add_column("Full Text")
+    for variant_name_text, correctness_payload in payload["correctness_by_variant"].items():
+        correctness.add_row(
+            variant_name_text,
+            str(correctness_payload["prompt_count"]),
+            str(correctness_payload["all_prompts_token_ids_match"]),
+            str(correctness_payload["all_prompts_generated_text_match"]),
+            str(correctness_payload["all_prompts_full_text_match"]),
+        )
+
+    console.print(summary)
+    console.print(ranking)
+    console.print(correctness)
     console.print(f"Saved benchmark JSON to: {output_path}")
     console.print_json(json.dumps(payload, ensure_ascii=False))
 

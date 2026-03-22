@@ -820,6 +820,306 @@ def benchmark_transformers_proposal_policy_compare_configs(
     return payload, output_path
 
 
+def benchmark_transformers_proposal_policy_prompt_set_compare_configs(
+    heuristic_config: TransformersRunConfig,
+    controller_variant_configs: dict[str, TransformersRunConfig],
+    *,
+    prompts: Sequence[str],
+    warmup_runs: int = 1,
+    repeat_runs: int = 5,
+    output_dir: str | Path = "outputs/analysis/proposal_policy_prompt_set_compare",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if not controller_variant_configs:
+        raise ValueError("Provide at least one controller variant config.")
+
+    prompt_texts = [prompt.strip() for prompt in prompts if prompt.strip()]
+    if not prompt_texts:
+        raise ValueError("Provide at least one non-empty prompt.")
+
+    shared_config = _validate_proposal_policy_prompt_set_variant_configs(
+        heuristic_config=heuristic_config,
+        controller_variant_configs=controller_variant_configs,
+    )
+    variant_names = ["heuristic", *controller_variant_configs]
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(shared_config.draft_model)
+    target = HFModelAdapter.from_pretrained(shared_config.target_model)
+    model_load_sec = time.perf_counter() - started
+
+    decoders = {
+        "heuristic": SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=heuristic_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        ),
+    }
+    for variant_name, variant_config in controller_variant_configs.items():
+        decoders[variant_name] = SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=variant_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        )
+
+    target_only_runs: list[BenchmarkRunResult] = []
+    speculative_runs_by_variant: dict[str, list[BenchmarkRunResult]] = {
+        variant_name: [] for variant_name in variant_names
+    }
+    correctness_by_variant: dict[str, list[BenchmarkCorrectness]] = {
+        variant_name: [] for variant_name in variant_names
+    }
+    prompt_runs: dict[str, dict[str, object]] = {}
+
+    try:
+        for prompt_index, prompt_text in enumerate(prompt_texts, start=1):
+            prompt_ids = target.encode(prompt_text)
+            scenarios = [
+                BenchmarkScenarioDefinition(
+                    name="target_only",
+                    mode="target_only",
+                    run_once=lambda prompt_ids=prompt_ids: generate_autoregressive_result(
+                        target,
+                        prompt_ids,
+                        decode_config=shared_config.decode,
+                        sampling_config=shared_config.sampling,
+                        seed=shared_config.seed,
+                    ),
+                ),
+                *[
+                    BenchmarkScenarioDefinition(
+                        name=f"speculative_{variant_name}",
+                        mode="speculative",
+                        run_once=lambda decoder=decoders[variant_name], prompt_ids=prompt_ids: (
+                            decoder.generate(
+                                prompt_ids,
+                                collect_traces=False,
+                            )
+                        ),
+                    )
+                    for variant_name in variant_names
+                ],
+            ]
+            interleaved = _run_interleaved_benchmark_scenarios(
+                scenarios,
+                warmup_runs=warmup_runs,
+                repeat_runs=repeat_runs,
+            )
+            prompt_target_only = interleaved.scenarios["target_only"]
+            prompt_target_only_first = interleaved.first_results["target_only"]
+            target_only_runs.extend(prompt_target_only.runs)
+
+            prompt_speculative_by_variant: dict[str, dict] = {}
+            prompt_speculative_runs_by_variant: dict[str, list[dict]] = {}
+            prompt_speculative_stats_by_variant: dict[str, dict] = {}
+            prompt_comparison_by_variant: dict[str, dict] = {}
+            prompt_correctness_by_variant: dict[str, dict] = {}
+            prompt_effect_vs_heuristic_by_variant: dict[str, dict] = {}
+
+            for variant_name in variant_names:
+                scenario_key = f"speculative_{variant_name}"
+                scenario = interleaved.scenarios[scenario_key]
+                speculative_runs_by_variant[variant_name].extend(scenario.runs)
+                correctness = _build_correctness(
+                    target,
+                    prompt_target_only_first,
+                    interleaved.first_results[scenario_key],
+                )
+                correctness_by_variant[variant_name].append(correctness)
+                prompt_speculative_by_variant[variant_name] = asdict(scenario.summary)
+                prompt_speculative_runs_by_variant[variant_name] = [
+                    asdict(run) for run in scenario.runs
+                ]
+                prompt_speculative_stats_by_variant[variant_name] = (
+                    _build_benchmark_stats_payload(
+                        scenario.runs,
+                        model_load_sec=model_load_sec,
+                    )
+                )
+                prompt_comparison_by_variant[variant_name] = asdict(
+                    _build_comparison_against_target_only(
+                        target_only=prompt_target_only.summary,
+                        speculative=scenario.summary,
+                    )
+                )
+                prompt_correctness_by_variant[variant_name] = asdict(correctness)
+                if variant_name == "heuristic":
+                    continue
+                prompt_effect_vs_heuristic_by_variant[variant_name] = (
+                    _build_round_controller_effect_vs_heuristic(
+                        heuristic=interleaved.scenarios["speculative_heuristic"].summary,
+                        round_controller=scenario.summary,
+                        heuristic_runs=interleaved.scenarios["speculative_heuristic"].runs,
+                        round_controller_runs=scenario.runs,
+                    )
+                )
+
+            prompt_key = f"prompt_{prompt_index}"
+            prompt_runs[prompt_key] = {
+                "prompt_preview": prompt_text[:120],
+                "prompt_length_tokens": len(prompt_ids),
+                "target_only": asdict(prompt_target_only.summary),
+                "target_only_runs": [asdict(run) for run in prompt_target_only.runs],
+                "target_only_stats": _build_benchmark_stats_payload(
+                    prompt_target_only.runs,
+                    model_load_sec=model_load_sec,
+                ),
+                "speculative_by_variant": prompt_speculative_by_variant,
+                "speculative_runs_by_variant": prompt_speculative_runs_by_variant,
+                "speculative_stats_by_variant": prompt_speculative_stats_by_variant,
+                "comparison_by_variant": prompt_comparison_by_variant,
+                "correctness_by_variant": prompt_correctness_by_variant,
+                "effect_vs_heuristic_by_variant": prompt_effect_vs_heuristic_by_variant,
+                "measurement_cycles": interleaved.cycle_orders,
+            }
+
+        target_only_summary = _summarize_benchmark_runs(target_only_runs)
+        speculative_by_variant_payload: dict[str, dict] = {}
+        speculative_runs_by_variant_payload: dict[str, list[dict]] = {}
+        speculative_stats_by_variant_payload: dict[str, dict] = {}
+        comparison_by_variant_payload: dict[str, dict] = {}
+        correctness_by_variant_payload: dict[str, dict] = {}
+        effect_vs_heuristic_by_variant_payload: dict[str, dict] = {}
+        ranking_rows: list[dict[str, object]] = []
+
+        heuristic_summary = _summarize_benchmark_runs(speculative_runs_by_variant["heuristic"])
+        for variant_name in variant_names:
+            variant_runs = speculative_runs_by_variant[variant_name]
+            variant_summary = _summarize_benchmark_runs(variant_runs)
+            speculative_by_variant_payload[variant_name] = asdict(variant_summary)
+            speculative_runs_by_variant_payload[variant_name] = [
+                asdict(run) for run in variant_runs
+            ]
+            speculative_stats_by_variant_payload[variant_name] = (
+                _build_benchmark_stats_payload(
+                    variant_runs,
+                    model_load_sec=model_load_sec,
+                )
+            )
+            comparison_by_variant_payload[variant_name] = asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only_summary,
+                    speculative=variant_summary,
+                )
+            )
+            correctness_by_variant_payload[variant_name] = (
+                _build_prompt_set_correctness_payload(
+                    correctness_by_variant[variant_name]
+                )
+            )
+            if variant_name != "heuristic":
+                effect_vs_heuristic_by_variant_payload[variant_name] = (
+                    _build_round_controller_effect_vs_heuristic(
+                        heuristic=heuristic_summary,
+                        round_controller=variant_summary,
+                        heuristic_runs=speculative_runs_by_variant["heuristic"],
+                        round_controller_runs=variant_runs,
+                    )
+                )
+
+            ranking_row = {
+                "variant_name": variant_name,
+                "wall_time_sec": variant_summary.wall_time_sec,
+                "tokens_per_sec": variant_summary.tokens_per_sec,
+                "target_model_calls": variant_summary.target_model_calls,
+                "draft_model_calls": variant_summary.draft_model_calls,
+                "acceptance_rate": variant_summary.acceptance_rate,
+            }
+            if variant_name == "heuristic":
+                ranking_row["wall_time_sec_saved_vs_heuristic"] = 0.0
+                ranking_row["tokens_per_sec_ratio_vs_heuristic"] = 1.0
+            else:
+                effect_vs_heuristic = effect_vs_heuristic_by_variant_payload[variant_name]
+                ranking_row["wall_time_sec_saved_vs_heuristic"] = effect_vs_heuristic[
+                    "wall_time_sec_saved_by_round_controller"
+                ]
+                ranking_row["tokens_per_sec_ratio_vs_heuristic"] = effect_vs_heuristic[
+                    "tokens_per_sec_ratio_round_controller_vs_heuristic"
+                ]
+            ranking_rows.append(ranking_row)
+
+        ranking_rows.sort(
+            key=lambda row: (
+                float(row["wall_time_sec"]),
+                -float(row["tokens_per_sec"]),
+                int(row["target_model_calls"]),
+                int(row["draft_model_calls"]),
+                str(row["variant_name"]),
+            )
+        )
+        for rank, row in enumerate(ranking_rows, start=1):
+            row["rank_by_wall_time_sec"] = rank
+
+        payload = {
+            "config": {
+                "runtime": shared_config.runtime,
+                "prompt_count": len(prompt_texts),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "gamma": shared_config.decode.gamma,
+                **_shared_generation_config_payload(shared_config),
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    shared_config.decode
+                ),
+                "draft_model": shared_config.draft_model.model_name,
+                "target_model": shared_config.target_model.model_name,
+                "draft_cache_implementation": shared_config.draft_model.cache_implementation,
+                "draft_compile_enabled": shared_config.draft_model.compile_enabled,
+                "draft_compile_backend": shared_config.draft_model.compile_backend,
+                "draft_compile_mode": shared_config.draft_model.compile_mode,
+                "target_cache_implementation": shared_config.target_model.cache_implementation,
+                "target_compile_enabled": shared_config.target_model.compile_enabled,
+                "target_compile_backend": shared_config.target_model.compile_backend,
+                "target_compile_mode": shared_config.target_model.compile_mode,
+                "comparison_baseline_variant": "heuristic",
+                "comparison_variants": variant_names,
+                "measurement_style": (
+                    "single_process_shared_models_interleaved_proposal_policy_prompt_set_compare"
+                ),
+            },
+            "variant_decode_configs": {
+                "heuristic": _heuristic_decode_config_payload(heuristic_config.decode),
+                **{
+                    variant_name: _round_controller_decode_config_payload(
+                        controller_variant_configs[variant_name].decode
+                    )
+                    for variant_name in controller_variant_configs
+                },
+            },
+            "target_only": asdict(target_only_summary),
+            "target_only_runs": [asdict(run) for run in target_only_runs],
+            "target_only_stats": _build_benchmark_stats_payload(
+                target_only_runs,
+                model_load_sec=model_load_sec,
+            ),
+            "speculative_by_variant": speculative_by_variant_payload,
+            "speculative_runs_by_variant": speculative_runs_by_variant_payload,
+            "speculative_stats_by_variant": speculative_stats_by_variant_payload,
+            "comparison_by_variant": comparison_by_variant_payload,
+            "correctness_by_variant": correctness_by_variant_payload,
+            "effect_vs_heuristic_by_variant": effect_vs_heuristic_by_variant_payload,
+            "ranked_variants_by_wall_time_sec": ranking_rows,
+            "best_variant_by_wall_time_sec": None if not ranking_rows else ranking_rows[0],
+            "prompt_runs": prompt_runs,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_proposal_policy_prompt_set_compare",
+    )
+    return payload, output_path
+
+
 def benchmark_transformers_proposal_policy_joint_search_configs(
     heuristic_config: TransformersRunConfig,
     round_controller_config: TransformersRunConfig,
@@ -2841,6 +3141,7 @@ def _validate_proposal_policy_compare_configs(
     *,
     heuristic_config: TransformersRunConfig,
     round_controller_config: TransformersRunConfig,
+    require_prompt_match: bool = True,
 ) -> TransformersRunConfig:
     if heuristic_config.sampling.strategy != "greedy":
         raise ValueError(
@@ -2871,7 +3172,7 @@ def _validate_proposal_policy_compare_configs(
         mismatches.append("draft_model")
     if heuristic_config.target_model != round_controller_config.target_model:
         mismatches.append("target_model")
-    if heuristic_config.prompt != round_controller_config.prompt:
+    if require_prompt_match and heuristic_config.prompt != round_controller_config.prompt:
         mismatches.append("prompt")
     if heuristic_config.sampling != round_controller_config.sampling:
         mismatches.append("sampling")
@@ -2903,6 +3204,28 @@ def _validate_proposal_policy_compare_configs(
         raise ValueError(
             "Proposal-policy compare requires matching shared settings across "
             f"configs: {', '.join(mismatches)}."
+        )
+    return heuristic_config
+
+
+def _validate_proposal_policy_prompt_set_variant_configs(
+    *,
+    heuristic_config: TransformersRunConfig,
+    controller_variant_configs: dict[str, TransformersRunConfig],
+) -> TransformersRunConfig:
+    if not controller_variant_configs:
+        raise ValueError("Provide at least one controller variant config.")
+
+    for variant_name, variant_config in controller_variant_configs.items():
+        if variant_name in {"target_only", "heuristic"}:
+            raise ValueError(
+                "Controller variant names must not reuse reserved names: "
+                "'target_only' or 'heuristic'."
+            )
+        _validate_proposal_policy_compare_configs(
+            heuristic_config=heuristic_config,
+            round_controller_config=variant_config,
+            require_prompt_match=False,
         )
     return heuristic_config
 
@@ -3044,6 +3367,34 @@ def _build_round_controller_effect_vs_heuristic(
             )
         )
     return payload
+
+
+def _build_prompt_set_correctness_payload(
+    correctness_records: Sequence[BenchmarkCorrectness],
+) -> dict[str, int | bool]:
+    if not correctness_records:
+        raise ValueError("Expected at least one correctness record.")
+    return {
+        "prompt_count": len(correctness_records),
+        "matching_token_ids_prompt_count": sum(
+            correctness.token_ids_match for correctness in correctness_records
+        ),
+        "matching_generated_text_prompt_count": sum(
+            correctness.generated_text_match for correctness in correctness_records
+        ),
+        "matching_full_text_prompt_count": sum(
+            correctness.full_text_match for correctness in correctness_records
+        ),
+        "all_prompts_token_ids_match": all(
+            correctness.token_ids_match for correctness in correctness_records
+        ),
+        "all_prompts_generated_text_match": all(
+            correctness.generated_text_match for correctness in correctness_records
+        ),
+        "all_prompts_full_text_match": all(
+            correctness.full_text_match for correctness in correctness_records
+        ),
+    }
 
 
 def _format_positive_float_slug(value: float) -> str:

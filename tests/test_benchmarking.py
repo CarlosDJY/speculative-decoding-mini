@@ -27,6 +27,7 @@ from specdec.benchmarking import (
     benchmark_transformers_logit_gap_compare_config,
     benchmark_transformers_proposal_policy_compare_configs,
     benchmark_transformers_proposal_policy_joint_search_configs,
+    benchmark_transformers_proposal_policy_prompt_set_compare_configs,
     benchmark_transformers_round_gating_compare_config,
 )
 from specdec.config import DecodeConfig, HFModelConfig, SamplingConfig, TransformersRunConfig
@@ -969,6 +970,210 @@ def test_benchmark_transformers_proposal_policy_compare_configs_builds_payload(
         == -0.1
     )
     assert output_path == tmp_path / "benchmark_proposal_policy_compare.json"
+
+
+def test_benchmark_transformers_proposal_policy_prompt_set_compare_configs_builds_payload(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    import specdec.benchmarking as benchmarking
+
+    heuristic_config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_logit_gap_threshold=1.0,
+            proposal_logit_gap_start_step=1,
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Heuristic prompt",
+        seed=7,
+    )
+    gain_vs_stop_config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Gain prompt",
+        seed=7,
+    )
+    runtime_aligned_config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_round_selection_mode="learned_total_length",
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            proposal_cost_model_learned_controller_path="outputs/analysis/artifact.json",
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Runtime prompt",
+        seed=7,
+    )
+
+    class FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def encode(self, text: str) -> list[int]:
+            return [1, len(text)]
+
+        def decode(self, token_ids: list[int]) -> str:
+            return " ".join(str(token_id) for token_id in token_ids)
+
+    class FakeDecoder:
+        def __init__(self, *args, decode_config, **kwargs) -> None:
+            self.decode_config = decode_config
+
+        def generate(self, prompt_ids, collect_traces=False):
+            return _make_generation_result([5, 6, 7])
+
+    monkeypatch.setattr(
+        benchmarking.HFModelAdapter,
+        "from_pretrained",
+        classmethod(lambda cls, model_config: FakeAdapter(model_config.model_name)),
+    )
+    monkeypatch.setattr(benchmarking, "SpeculativeDecoder", FakeDecoder)
+    monkeypatch.setattr(benchmarking, "_release_models", lambda *args: None)
+    monkeypatch.setattr(
+        benchmarking,
+        "_write_benchmark_payload_with_prefix",
+        lambda payload, output_dir, filename_prefix: tmp_path / f"{filename_prefix}.json",
+    )
+
+    prompt_call_index = {"value": 0}
+
+    def fake_run_interleaved(scenarios, *, warmup_runs, repeat_runs):
+        prompt_call_index["value"] += 1
+        prompt_index = prompt_call_index["value"]
+        expected_names = [
+            "target_only",
+            "speculative_heuristic",
+            "speculative_gain_vs_stop",
+            "speculative_runtime_aligned",
+        ]
+        assert [scenario.name for scenario in scenarios] == expected_names
+        return InterleavedBenchmarkResult(
+            scenarios={
+                "target_only": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="target_only",
+                        wall_time_sec=1.50 + 0.10 * prompt_index,
+                        tokens_per_sec=42.0 - prompt_index,
+                        target_model_calls=64,
+                        draft_model_calls=0,
+                        acceptance_rate=None,
+                    )
+                ),
+                "speculative_heuristic": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.80 + 0.05 * prompt_index,
+                        tokens_per_sec=35.0 - prompt_index,
+                        target_model_calls=29,
+                        draft_model_calls=41,
+                        acceptance_rate=0.90,
+                    )
+                ),
+                "speculative_gain_vs_stop": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.76 + 0.04 * prompt_index,
+                        tokens_per_sec=36.0 - prompt_index,
+                        target_model_calls=28,
+                        draft_model_calls=42,
+                        acceptance_rate=0.89,
+                    )
+                ),
+                "speculative_runtime_aligned": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.68 + 0.03 * prompt_index,
+                        tokens_per_sec=38.0 - prompt_index,
+                        target_model_calls=27,
+                        draft_model_calls=40,
+                        acceptance_rate=0.88,
+                    )
+                ),
+            },
+            first_results={
+                "target_only": _make_generation_result([5, 6, 7]),
+                "speculative_heuristic": _make_generation_result([5, 6, 7]),
+                "speculative_gain_vs_stop": _make_generation_result([5, 6, 7]),
+                "speculative_runtime_aligned": _make_generation_result([5, 6, 7]),
+            },
+            cycle_orders=[expected_names],
+        )
+
+    monkeypatch.setattr(benchmarking, "_run_interleaved_benchmark_scenarios", fake_run_interleaved)
+
+    payload, output_path = (
+        benchmark_transformers_proposal_policy_prompt_set_compare_configs(
+            heuristic_config,
+            {
+                "gain_vs_stop": gain_vs_stop_config,
+                "runtime_aligned": runtime_aligned_config,
+            },
+            prompts=[
+                "Prompt one",
+                "Prompt two",
+            ],
+            warmup_runs=1,
+            repeat_runs=1,
+            output_dir=tmp_path,
+        )
+    )
+
+    assert payload["config"]["measurement_style"].endswith(
+        "proposal_policy_prompt_set_compare"
+    )
+    assert payload["config"]["prompt_count"] == 2
+    assert list(payload["speculative_by_variant"]) == [
+        "heuristic",
+        "gain_vs_stop",
+        "runtime_aligned",
+    ]
+    assert payload["target_only_stats"]["run_count"] == 2
+    assert payload["correctness_by_variant"]["runtime_aligned"]["prompt_count"] == 2
+    assert payload["correctness_by_variant"]["runtime_aligned"]["all_prompts_full_text_match"]
+    assert (
+        payload["effect_vs_heuristic_by_variant"]["runtime_aligned"][
+            "wall_time_sec_saved_by_round_controller"
+        ]
+        > 0.0
+    )
+    assert payload["best_variant_by_wall_time_sec"]["variant_name"] == "runtime_aligned"
+    assert list(payload["prompt_runs"]) == ["prompt_1", "prompt_2"]
+    assert payload["prompt_runs"]["prompt_1"]["measurement_cycles"][0] == [
+        "target_only",
+        "speculative_heuristic",
+        "speculative_gain_vs_stop",
+        "speculative_runtime_aligned",
+    ]
+    assert output_path == tmp_path / "benchmark_proposal_policy_prompt_set_compare.json"
 
 
 def test_benchmark_transformers_proposal_policy_joint_search_configs_builds_payload(

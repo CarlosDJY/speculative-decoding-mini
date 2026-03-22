@@ -1,0 +1,23 @@
+# Progress Log
+
+## 2026-03-23
+
+### Proposal-policy prompt-set compare follow-up
+
+- Read back the new prompt-set compare artifact instead of rerunning the full
+  benchmark.
+- Confirmed the aggregate result:
+  - `gain_vs_stop` is currently the fastest speculative variant on the
+    maintained SmolLM2 prompt set.
+- Confirmed the prompt-level winner distribution:
+  - `gain_vs_stop`: `8 / 10`
+  - `runtime_aligned`: `2 / 10`
+- Confirmed the broader correctness caveat:
+  - all speculative variants match target-only on only `6 / 10` prompts
+  - the same four prompts mismatch across all variants
+- Wrote:
+  - `.codex/research/proposal_policy_prompt_set_compare_20260323.md`
+  - `.codex/plans/proposal_policy_prompt_set_compare_20260323.md`
+- Pending at this point:
+  - full validation rerun
+  - git commit
