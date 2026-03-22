@@ -399,3 +399,74 @@
   - self-speculative / early-exit
   - MTP / multi-token proposal
   - more decode-native runtime/backend exploration
+
+## Session: 2026-03-22 Draft Layer Sweep And Target Verify Read-Back
+
+### Actions taken
+- Ran a direct-Python draft `max_decoder_layers` sweep on the maintained SmolLM2
+  config with:
+  - `base`
+  - `24`
+  - `20`
+  - `16`
+  - `12`
+  - `8`
+- Ran a deeper target verify breakdown probe to separate:
+  - wrapper cost
+  - model-call cost
+  - module-group cost
+- Added a compact research note:
+  - `.codex/research/layer_sweep_and_target_verify_20260322.md`
+
+### Reliable artifacts
+- `outputs/analysis/layer_sweeps/benchmark_draft_layer_sweep_20260322_191526_550705.json`
+- `outputs/analysis/target_verify_breakdown/target_verify_forward_breakdown_probe_20260322_191205.json`
+- `outputs/analysis/target_decode_runtime/chunk_1/decode_runtime_probe_20260322_192002.json`
+- `outputs/analysis/target_decode_runtime/chunk_2/decode_runtime_probe_20260322_192008.json`
+- `outputs/analysis/target_decode_runtime/chunk_3/decode_runtime_probe_20260322_192015.json`
+- `outputs/analysis/target_decode_runtime/chunk_4/decode_runtime_probe_20260322_192022.json`
+
+### Outcome
+- On the current maintained path, direct draft layer cropping is strongly
+  net-negative:
+  - all cropped variants remained exact
+  - but acceptance collapsed and target calls re-inflated badly
+- The target verify read-back is now even clearer:
+  - wrapper/materialization overhead is tiny
+  - the real cost is still inside model forward
+  - and steady-state 2-4 token batched target verify remains relatively efficient
+
+## Session: 2026-03-22 Simple Cost Model And Combined Search
+
+### Actions taken
+- Measured steady-state draft single-token append costs for:
+  - base draft
+  - `layers_12`
+  - `layers_8`
+- Built a simple cost interpretation from:
+  - draft append cost
+  - target verify batched cost
+- Ran a combined exploratory search over:
+  - layer variant
+  - `gamma`
+  - `proposal_logit_gap_threshold`
+- Added a compact research note:
+  - `.codex/research/cost_model_and_joint_search_20260322.md`
+
+### Reliable artifacts
+- `outputs/analysis/draft_decode_runtime/base/decode_runtime_probe_20260322_191841.json`
+- `outputs/analysis/draft_decode_runtime/layers_12/decode_runtime_probe_20260322_191857.json`
+- `outputs/analysis/draft_decode_runtime/layers_8/decode_runtime_probe_20260322_191909.json`
+- `outputs/analysis/combined_search/combined_layer_gamma_threshold_search_20260322.json`
+
+### Outcome
+- The simple cost picture is now much clearer:
+  - base draft single-token proposal append is roughly as expensive as a whole
+    batched target verify call
+- The best tested point in the combined search remains:
+  - uncut base draft
+  - `gamma = 2`
+  - `proposal_logit_gap_threshold = 1.0`
+- Cropped drafts only become less bad when `gamma` collapses toward `1`, which is
+  consistent with the interpretation that low-quality draft lookahead no longer pays
+  for itself.
