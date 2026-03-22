@@ -969,3 +969,74 @@
   - revisit runtime-side cost terms using this stronger controller baseline
   - especially whether target verify and draft append costs should be refreshed and
     retuned around the new quality-aware operating point
+
+## Session: 2026-03-23 Quality-Aware Cost Retune
+
+### Actions taken
+- Re-probed microcosts on top of the new quality-aware controller baseline instead
+  of relying on older controller-era cost inputs.
+- Measured:
+  - draft decode runtime
+  - target verify wrapper/module breakdown for length `1`
+  - target verify wrapper/module breakdown for length `2`
+- Saved reprobe summary:
+  - `outputs/analysis/quality_signal_reprobe_20260323/quality_signal_reprobe_summary.json`
+- Main reprobe read-back:
+  - draft `session_append_token_from_fork`
+    - `~30.43 ms`
+  - draft `session_append_tokens_from_fork` with 4 tokens
+    - `~31.31 ms`
+  - target verify wrapper:
+    - length `1`
+      - `~22.08 ms`
+    - length `2`
+      - `~23.06 ms`
+- Used the stronger quality-aware controller as the new base config and ran a small
+  joint search over:
+  - `future_token_value_ms`
+    - `36`
+    - `38`
+    - `40`
+    - `42`
+  - verify schedules:
+    - `[18.4525, 22.4525]`
+    - `[18.4525, 23.9950]`
+    - `[18.4525, 25.9525]`
+- Joint-search artifact:
+  - `outputs/analysis/quality_aware_joint_search_20260323/benchmark_proposal_policy_joint_search_20260323_030559_515889.json`
+- Promoted the best point from that grid into a maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv42_schedule3_quality_0_5_20260323.yaml`
+- Ran a focused 7-run shared-process confirmation compare for that config.
+
+### Main artifact
+- `outputs/analysis/quality_aware_joint_search_20260323/benchmark_proposal_policy_compare_20260323_030807_458652.json`
+
+### Outcome
+- The quality-aware controller continues to beat heuristic after retuning.
+- Confirmed compare:
+  - heuristic:
+    - `~1.9449 s`
+    - `29` target calls
+    - `41` draft calls
+  - retuned quality-aware controller:
+    - `~1.9246 s`
+    - `27` target calls
+    - `43` draft calls
+- So the retuned controller buys about:
+  - `20.2 ms`
+    - against heuristic
+- Honest status:
+  - target-only is still faster:
+    - `~1.8443 s`
+- The reprobe and retune together sharpen the remaining diagnosis:
+  - controller quality is no longer the main blocker
+  - draft single-token runtime is still expensive enough that even improved target
+    verify reduction does not close the full end-to-end gap
+
+### Updated next-step framing
+- Keep the retuned `fv42 + schedule3 + quality_weight 0.5` controller as the new
+  maintained speculative-controller reference point.
+- The next highest-value work should now move back toward runtime structure:
+  - reduce draft single-token continuation count
+  - or reduce its per-call cost
+  - while preserving the now-better controller decisions

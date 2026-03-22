@@ -3006,3 +3006,65 @@
   - however, target-only is still faster than both speculative variants on this run
   - so this is a meaningful controller win, but not yet the end-to-end runtime win
     we ultimately want
+
+## 2026-03-23 Quality-Aware Retune Addendum
+
+- Re-probed the maintained quality-aware controller baseline instead of continuing to
+  rely on older pre-quality-signal microcost inputs.
+- New draft-side read-back:
+  - `session_append_token_from_fork`
+    - about `30.43 ms`
+  - `session_append_tokens_from_fork` for 4 tokens
+    - about `31.31 ms`
+- Main runtime interpretation from the re-probe:
+  - draft single-token continuation is still the dominant marginal proposal cost
+  - batched multi-token append remains dramatically cheaper per token
+  - so controller tuning should continue to price each extra draft single-token step
+    very carefully
+- New target verify wrapper read-back:
+  - length `1`
+    - about `22.08 ms`
+  - length `2`
+    - about `23.06 ms`
+- New probe artifacts:
+  - `outputs/analysis/quality_signal_reprobe_20260323/decode_runtime_probe_20260323_030025.json`
+  - `outputs/analysis/quality_signal_reprobe_20260323/target_verify_forward_breakdown_probe_20260323_030030.json`
+  - `outputs/analysis/quality_signal_reprobe_20260323/target_verify_forward_breakdown_probe_20260323_030035.json`
+  - `outputs/analysis/quality_signal_reprobe_20260323/quality_signal_reprobe_summary.json`
+- Ran a quality-aware joint search around:
+  - `future_token_value_ms`
+    - `36`
+    - `38`
+    - `40`
+    - `42`
+  - verify schedules:
+    - `[18.4525, 22.4525]`
+    - `[18.4525, 23.9950]`
+    - `[18.4525, 25.9525]`
+- Joint-search artifact:
+  - `outputs/analysis/quality_aware_joint_search_20260323/benchmark_proposal_policy_joint_search_20260323_030559_515889.json`
+- Best point from that grid:
+  - `future_token_value_ms = 42.0`
+  - verify schedule:
+    - `[18.4525, 25.9525]`
+- Saved maintained config for that point:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv42_schedule3_quality_0_5_20260323.yaml`
+- Follow-up confirmation compare artifact:
+  - `outputs/analysis/quality_aware_joint_search_20260323/benchmark_proposal_policy_compare_20260323_030807_458652.json`
+- Confirmed read-back on that point:
+  - heuristic:
+    - `~1.9449 s`
+    - `29` target calls
+    - `41` draft calls
+  - retuned quality-aware controller:
+    - `~1.9246 s`
+    - `27` target calls
+    - `43` draft calls
+  - target-only:
+    - `~1.8443 s`
+- Main interpretation:
+  - retuning around the quality-aware controller does help a bit more
+  - the controller still wins against heuristic, and the confirmed gain is now about
+    `20.2 ms` on this compare
+  - but target-only remains materially faster, so the remaining wall-clock gap is
+    now more clearly a runtime-side problem than a controller-only problem
