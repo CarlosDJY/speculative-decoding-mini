@@ -964,6 +964,7 @@ class SpeculativeDecoder:
         previous_round_state_label: str,
         step_index: int,
         quality_adjustment: float = 0.0,
+        previous_cumulative_accept_probability: float | None = None,
     ) -> tuple[float, str | None]:
         if self._acceptance_calibration_model is None:
             raise RuntimeError(
@@ -975,6 +976,10 @@ class SpeculativeDecoder:
             step_index=step_index,
         )
         adjusted_future_prior = min(1.0, max(0.0, future_prior + quality_adjustment))
+        adjusted_future_prior = self._clamp_cumulative_accept_probability(
+            probability=adjusted_future_prior,
+            previous_cumulative_accept_probability=previous_cumulative_accept_probability,
+        )
         return (
             adjusted_future_prior,
             self._resolve_acceptance_context_key(
@@ -1046,7 +1051,7 @@ class SpeculativeDecoder:
     def _score_round_level_candidate(
         self,
         *,
-        accept_probabilities: Sequence[float],
+        cumulative_accept_probabilities: Sequence[float],
         total_length: int,
         observed_count: int,
         remaining_generation_budget: int,
@@ -1058,7 +1063,7 @@ class SpeculativeDecoder:
                 "Round-level cost-model controller is missing draft or token-value inputs."
             )
         expected_emitted_tokens = self._expected_round_emitted_tokens(
-            accept_probabilities=accept_probabilities,
+            cumulative_accept_probabilities=cumulative_accept_probabilities,
             total_length=total_length,
             remaining_generation_budget=remaining_generation_budget,
         )
@@ -1072,33 +1077,38 @@ class SpeculativeDecoder:
     def _select_best_total_score_round_level_cost_model_plan(
         self,
         *,
-        observed_accept_probabilities: Sequence[float],
+        observed_cumulative_accept_probabilities: Sequence[float],
         proposal_length_cap: int,
         remaining_generation_budget: int,
         previous_round_state_label: str,
         quality_adjustment: float,
     ) -> tuple[int, float, str | None]:
-        observed_count = len(observed_accept_probabilities)
+        observed_count = len(observed_cumulative_accept_probabilities)
         acceptance_context_key: str | None = None
         candidate_scores: list[tuple[int, float]] = []
         for total_length in range(observed_count, proposal_length_cap + 1):
-            accept_probabilities = list(observed_accept_probabilities)
+            cumulative_accept_probabilities = list(observed_cumulative_accept_probabilities)
             for future_step_index in range(observed_count + 1, total_length + 1):
                 future_accept_probability, future_context_key = (
                     self._estimate_round_level_future_accept_probability(
                         previous_round_state_label=previous_round_state_label,
                         step_index=future_step_index,
                         quality_adjustment=quality_adjustment,
+                        previous_cumulative_accept_probability=(
+                            cumulative_accept_probabilities[-1]
+                            if cumulative_accept_probabilities
+                            else None
+                        ),
                     )
                 )
-                accept_probabilities.append(future_accept_probability)
+                cumulative_accept_probabilities.append(future_accept_probability)
                 if acceptance_context_key is None:
                     acceptance_context_key = future_context_key
             candidate_scores.append(
                 (
                     total_length,
                     self._score_round_level_candidate(
-                        accept_probabilities=accept_probabilities,
+                        cumulative_accept_probabilities=cumulative_accept_probabilities,
                         total_length=total_length,
                         observed_count=observed_count,
                         remaining_generation_budget=remaining_generation_budget,
@@ -1115,16 +1125,16 @@ class SpeculativeDecoder:
         self,
         *,
         observed_proposal_logit_gaps: Sequence[float],
-        observed_accept_probabilities: Sequence[float],
+        observed_cumulative_accept_probabilities: Sequence[float],
         proposal_length_cap: int,
         remaining_generation_budget: int,
         previous_round_state_label: str,
         quality_adjustment: float,
         stop_score_ms: float,
     ) -> tuple[int, float, str | None, float | None]:
-        observed_count = len(observed_accept_probabilities)
+        observed_count = len(observed_cumulative_accept_probabilities)
         acceptance_context_key: str | None = None
-        current_accept_probabilities = list(observed_accept_probabilities)
+        current_cumulative_accept_probabilities = list(observed_cumulative_accept_probabilities)
         current_score_ms = stop_score_ms
         selected_total_length = observed_count
         best_score_ms = stop_score_ms
@@ -1140,6 +1150,11 @@ class SpeculativeDecoder:
                         observed_gap=observed_proposal_logit_gaps[-1],
                         future_step_index=future_step_index,
                         quality_adjustment=quality_adjustment,
+                        previous_cumulative_accept_probability=(
+                            current_cumulative_accept_probabilities[-1]
+                            if current_cumulative_accept_probabilities
+                            else None
+                        ),
                     )
                 )
                 if first_marginal_future_accept_probability is None:
@@ -1150,17 +1165,22 @@ class SpeculativeDecoder:
                         previous_round_state_label=previous_round_state_label,
                         step_index=future_step_index,
                         quality_adjustment=quality_adjustment,
+                        previous_cumulative_accept_probability=(
+                            current_cumulative_accept_probabilities[-1]
+                            if current_cumulative_accept_probabilities
+                            else None
+                        ),
                     )
                 )
             if acceptance_context_key is None:
                 acceptance_context_key = future_context_key
-            candidate_accept_probabilities = [
-                *current_accept_probabilities,
+            candidate_cumulative_accept_probabilities = [
+                *current_cumulative_accept_probabilities,
                 future_accept_probability,
             ]
-            candidate_total_length = len(candidate_accept_probabilities)
+            candidate_total_length = len(candidate_cumulative_accept_probabilities)
             candidate_score_ms = self._score_round_level_candidate(
-                accept_probabilities=candidate_accept_probabilities,
+                cumulative_accept_probabilities=candidate_cumulative_accept_probabilities,
                 total_length=candidate_total_length,
                 observed_count=observed_count,
                 remaining_generation_budget=remaining_generation_budget,
@@ -1168,7 +1188,7 @@ class SpeculativeDecoder:
             marginal_gain_ms = candidate_score_ms - current_score_ms
             if marginal_gain_ms < margin_ms:
                 break
-            current_accept_probabilities = candidate_accept_probabilities
+            current_cumulative_accept_probabilities = candidate_cumulative_accept_probabilities
             current_score_ms = candidate_score_ms
             selected_total_length = candidate_total_length
             best_score_ms = candidate_score_ms
@@ -1187,6 +1207,7 @@ class SpeculativeDecoder:
         observed_gap: float,
         future_step_index: int,
         quality_adjustment: float = 0.0,
+        previous_cumulative_accept_probability: float | None = None,
     ) -> tuple[float, str | None]:
         if self._acceptance_calibration_model is None:
             raise RuntimeError(
@@ -1197,6 +1218,7 @@ class SpeculativeDecoder:
                 previous_round_state_label=previous_round_state_label,
                 step_index=future_step_index,
                 quality_adjustment=quality_adjustment,
+                previous_cumulative_accept_probability=previous_cumulative_accept_probability,
             )
         )
         direct_next_step_probability = (
@@ -1209,7 +1231,10 @@ class SpeculativeDecoder:
             )
         )
         return (
-            min(1.0, max(0.0, direct_next_step_probability)),
+            self._clamp_cumulative_accept_probability(
+                probability=min(1.0, max(0.0, direct_next_step_probability)),
+                previous_cumulative_accept_probability=previous_cumulative_accept_probability,
+            ),
             acceptance_context_key,
         )
 
@@ -1231,7 +1256,7 @@ class SpeculativeDecoder:
             raise RuntimeError(
                 "Round-level cost-model controller is missing draft or token-value inputs."
             )
-        observed_accept_probabilities: list[float] = []
+        observed_cumulative_accept_probabilities: list[float] = []
         acceptance_context_key: str | None = None
         for step_offset, proposal_logit_gap in enumerate(observed_proposal_logit_gaps):
             estimated_accept_probability, acceptance_context_key = (
@@ -1241,13 +1266,22 @@ class SpeculativeDecoder:
                     step_index=step_offset + 1,
                 )
             )
-            observed_accept_probabilities.append(estimated_accept_probability)
+            observed_cumulative_accept_probabilities.append(
+                self._clamp_cumulative_accept_probability(
+                    probability=estimated_accept_probability,
+                    previous_cumulative_accept_probability=(
+                        observed_cumulative_accept_probabilities[-1]
+                        if observed_cumulative_accept_probabilities
+                        else None
+                    ),
+                )
+            )
         quality_adjustment = self._resolve_round_level_quality_adjustment(
-            observed_accept_probabilities=observed_accept_probabilities,
+            observed_accept_probabilities=observed_cumulative_accept_probabilities,
             previous_round_state_label=previous_round_state_label,
         )
         stop_score_ms = self._score_round_level_candidate(
-            accept_probabilities=observed_accept_probabilities,
+            cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
             total_length=observed_count,
             observed_count=observed_count,
             remaining_generation_budget=remaining_generation_budget,
@@ -1270,7 +1304,7 @@ class SpeculativeDecoder:
                 marginal_future_accept_probability,
             ) = self._select_greedy_marginal_round_level_cost_model_plan(
                 observed_proposal_logit_gaps=observed_proposal_logit_gaps,
-                observed_accept_probabilities=observed_accept_probabilities,
+                observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
                 proposal_length_cap=proposal_length_cap,
                 remaining_generation_budget=remaining_generation_budget,
                 previous_round_state_label=previous_round_state_label,
@@ -1285,7 +1319,7 @@ class SpeculativeDecoder:
                 best_score_ms,
                 future_acceptance_context_key,
             ) = self._select_best_total_score_round_level_cost_model_plan(
-                observed_accept_probabilities=observed_accept_probabilities,
+                observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
                 proposal_length_cap=proposal_length_cap,
                 remaining_generation_budget=remaining_generation_budget,
                 previous_round_state_label=previous_round_state_label,
@@ -1298,7 +1332,7 @@ class SpeculativeDecoder:
             best_score_ms=best_score_ms,
             stop_score_ms=stop_score_ms,
             score_improvement_ms=(best_score_ms - stop_score_ms),
-            selected_accept_probability=observed_accept_probabilities[-1],
+            selected_accept_probability=observed_cumulative_accept_probabilities[-1],
             quality_adjustment=quality_adjustment,
             acceptance_context_key=acceptance_context_key,
             guardrail_reason=guardrail_reason,
@@ -1309,19 +1343,43 @@ class SpeculativeDecoder:
     def _expected_round_emitted_tokens(
         self,
         *,
-        accept_probabilities: Sequence[float],
+        cumulative_accept_probabilities: Sequence[float],
         total_length: int,
         remaining_generation_budget: int,
     ) -> float:
-        survival_probability = 1.0
+        if total_length <= 0:
+            return 0.0
+        if len(cumulative_accept_probabilities) != total_length:
+            raise ValueError(
+                "Expected one cumulative acceptance probability per proposal position."
+            )
+        previous_cumulative_accept_probability = 1.0
         expected_emitted_tokens = 0.0
-        for step_index, accept_probability in enumerate(accept_probabilities, start=1):
-            rejection_probability = survival_probability * (1.0 - accept_probability)
+        for step_index, cumulative_accept_probability in enumerate(
+            cumulative_accept_probabilities,
+            start=1,
+        ):
+            rejection_probability = (
+                previous_cumulative_accept_probability - cumulative_accept_probability
+            )
             expected_emitted_tokens += rejection_probability * step_index
-            survival_probability *= accept_probability
+            previous_cumulative_accept_probability = cumulative_accept_probability
         extra_bonus = 1 if total_length < remaining_generation_budget else 0
-        expected_emitted_tokens += survival_probability * (total_length + extra_bonus)
+        expected_emitted_tokens += previous_cumulative_accept_probability * (
+            total_length + extra_bonus
+        )
         return expected_emitted_tokens
+
+    def _clamp_cumulative_accept_probability(
+        self,
+        *,
+        probability: float,
+        previous_cumulative_accept_probability: float | None,
+    ) -> float:
+        clamped_probability = min(1.0, max(0.0, float(probability)))
+        if previous_cumulative_accept_probability is None:
+            return clamped_probability
+        return min(clamped_probability, float(previous_cumulative_accept_probability))
 
     def _resolve_round_level_target_verify_ms(self, proposal_length: int) -> float:
         verify_ms_by_length = (

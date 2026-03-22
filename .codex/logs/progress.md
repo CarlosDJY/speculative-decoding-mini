@@ -842,3 +842,112 @@
   - reduce target cached-batched verify runtime further
   - or make the controller’s replacement decision more directly expected-cost aware
   - while checking whether draft runtime reductions change the controller optimum
+
+## Session: 2026-03-23 Expected-Cost Controller Semantics Alignment
+
+### Actions taken
+- Continued the in-progress `decoder.py` controller patch rather than starting a
+  new controller line.
+- Revalidated the acceptance artifact semantics against the builder/model:
+  - round-level probabilities are cumulative / joint acceptance probabilities
+  - not conditional per-step survival probabilities
+- Updated `src/specdec/decoder.py` so the round controller now:
+  - scores expected emitted tokens from cumulative probabilities directly
+  - clamps observed and future cumulative probabilities to be non-increasing
+- Added regression coverage in `tests/test_decoder_greedy.py` for:
+  - cumulative expected-emitted-token math
+  - monotonic clamping of future cumulative acceptance probability
+- Validated:
+  - `ruff check src/specdec tests`
+    - pass
+  - focused pytest set:
+    - pass
+  - full `pytest`
+    - pass
+
+### Real-model spot checks
+- Ran shared-process compare:
+  - heuristic vs cumulative-semantics `greedy_marginal`
+  - artifact:
+    - `outputs/analysis/controller_compare_followup_20260323/benchmark_proposal_policy_compare_20260323_022734_751073.json`
+- Ran shared-process compare:
+  - heuristic vs cumulative-semantics `greedy_marginal + after_full_accept guardrail`
+  - artifact:
+    - `outputs/analysis/controller_compare_followup_20260323/benchmark_proposal_policy_compare_20260323_022844_233011.json`
+
+### Outcome
+- The controller is now aligned with the calibration artifact semantics and has
+  regression tests that specifically protect that alignment.
+- Correctness stayed intact:
+  - all tests passed after the controller math change
+- On the maintained real-model path, the more direct expected-cost semantics did
+  not yet beat the heuristic baseline:
+  - `greedy_marginal` still saved target calls but lost on wall-clock
+  - `greedy_marginal + guardrail` also remained slower than heuristic in the
+    follow-up compare
+
+### Updated next-step framing
+- Keep this semantics fix:
+  - it removes a real modeling inconsistency
+- Do not jump straight to a learned controller yet:
+  - first exploit the now-correct expected-cost baseline more fully
+- The next high-value work remains:
+  - better acceptance / quality features inside the interpretable controller
+  - or tighter runtime shaping that changes the draft-vs-target tradeoff surface
+
+## Session: 2026-03-23 Expected-Cost Controller Semantics Alignment
+
+### Actions taken
+- Re-read the round-level controller and acceptance calibration semantics together.
+- Identified that the acceptance calibration artifact is cumulative / joint by step,
+  while the controller scoring path had been treating those probabilities as if they
+  were conditional survival probabilities.
+- Patched `src/specdec/decoder.py` so the maintained round controller now:
+  - interprets observed and forecast step probabilities as cumulative
+  - clamps future cumulative probabilities against the previously reached step
+  - computes expected emitted tokens from cumulative rejection mass directly
+- Added focused regression tests in:
+  - `tests/test_decoder_greedy.py`
+    - cumulative expected-emitted-token math
+    - cumulative-probability clamp behavior
+- Re-ran:
+  - `pytest`
+  - `ruff check src/specdec tests`
+- Ran a fresh real-model shared-process compare on:
+  - heuristic config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_heuristic_gap_1_0.yaml`
+  - upgraded controller config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv40_20260323.yaml`
+
+### Main artifact
+- `outputs/analysis/controller_compare/benchmark_proposal_policy_compare_20260323_022748_249484.json`
+
+### Outcome
+- Correctness and regression coverage are green after the semantics change:
+  - `145 passed`
+- On the maintained SmolLM2 real-model path, the upgraded controller is now more
+  directly aligned with the expected-cost formulation, and it further reduces:
+  - `target_model_calls`
+    - `29 -> 27`
+- But it also increases:
+  - `draft_model_calls`
+    - `41 -> 43`
+- Net result on this run:
+  - heuristic:
+    - `~2.3651 s`
+  - upgraded `best_total_score` controller:
+    - `~2.3773 s`
+- So the semantics fix improved controller fidelity and target-call efficiency, but
+  it still does not produce a stable wall-clock win over heuristic on the current
+  HF-native SmolLM2 stack.
+
+### Updated next-step framing
+- Keep this semantics fix as the new maintained controller baseline.
+- Next work should focus on:
+  - making target-verify savings more valuable
+  - or preventing the controller from buying those savings with too many extra
+    draft single-token calls
+- A good next concrete branch is:
+  - controller features that explicitly price draft continuation cost against
+    acceptance quality
+  - without jumping to a heavier learned model too early

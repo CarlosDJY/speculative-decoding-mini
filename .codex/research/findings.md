@@ -2808,3 +2808,148 @@
     local sweep
   - therefore the current residual-bias form of the quality signal should be
     kept as an experimental capability, not promoted as the new mainline setting
+
+## 2026-03-23 Round Controller Expected-Cost Semantics Fix
+
+- Re-read the acceptance calibration builder/model and confirmed an important
+  semantics point:
+  - the round-level acceptance artifact stores cumulative / joint acceptance
+    probabilities
+  - step `i` means:
+    - probability that the first `i` proposal tokens all survive verification
+  - `next_step_by_observed_step` also behaves as a cumulative probability for
+    reaching the next accepted position
+- The decoder round controller had drifted from that semantics:
+  - some expected-cost math still treated these values like conditional
+    survival probabilities
+- Patched `src/specdec/decoder.py` so round-level scoring is directly aligned
+  with cumulative probabilities:
+  - `_expected_round_emitted_tokens(...)` now uses:
+    - rejection at step `i`:
+      - `c_{i-1} - c_i`
+    - full-accept path:
+      - `c_L`
+  - future cumulative probabilities are clamped to be non-increasing across
+    steps
+  - observed probabilities are also clamped before scoring
+- Added focused regression tests in `tests/test_decoder_greedy.py`:
+  - direct cumulative expected-emitted-token math
+  - future cumulative probability clamp against the previous accepted prefix
+- Validation:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest`
+    - pass
+
+## 2026-03-23 Real-Model Spot Check After Semantics Fix
+
+- Ran shared-process compare on the maintained SmolLM2 path:
+  - heuristic config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_heuristic_gap_1_0.yaml`
+  - controller config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_greedy_marginal_fv40_20260323.yaml`
+  - artifact:
+    - `outputs/analysis/controller_compare_followup_20260323/benchmark_proposal_policy_compare_20260323_022734_751073.json`
+- Spot-check result:
+  - target-only:
+    - `~2.669 s`
+  - heuristic:
+    - `~2.777 s`
+    - `target_calls = 29`
+    - `draft_calls = 41`
+    - `acceptance = 90.24%`
+  - cumulative-semantics greedy-marginal controller:
+    - `~2.926 s`
+    - `target_calls = 27`
+    - `draft_calls = 43`
+    - `acceptance = 88.37%`
+- Interpretation:
+  - the controller is now more mathematically correct
+  - but this fix alone did not make `greedy_marginal` beat the maintained
+    heuristic baseline
+  - on this stack it still trades:
+    - fewer target calls
+    - for:
+      - more draft work
+      - slightly worse acceptance
+      - worse wall-clock
+
+## 2026-03-23 Guardrail Follow-Up After Semantics Fix
+
+- Re-ran the guarded controller variant:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_greedy_marginal_guardrail_1_0_fv40_20260323.yaml`
+  - artifact:
+    - `outputs/analysis/controller_compare_followup_20260323/benchmark_proposal_policy_compare_20260323_022844_233011.json`
+- Spot-check result:
+  - target-only:
+    - `~1.704 s`
+  - heuristic:
+    - `~1.801 s`
+  - guarded greedy-marginal controller:
+    - `~1.992 s`
+    - `target_calls = 32`
+    - `draft_calls = 41`
+    - `acceptance = 82.93%`
+- Interpretation:
+  - the corrected expected-cost semantics do not subsume the guardrail
+  - and in this short spot check the guarded variant was also worse than the
+    heuristic
+  - absolute wall-clock moved because this was a separate process / load cycle,
+    so the reliable conclusion is relative ranking inside each compare run
+
+## 2026-03-23 Small Neural Network Controller Note
+
+- A small neural network is still a plausible future extension, but it is not
+  the highest-leverage next step today.
+- Reason:
+  - the current blocker is not lack of function capacity first
+  - it is that we were still repairing the controller's probability semantics
+    and runtime tradeoff accounting
+- A learned controller would add new engineering costs:
+  - dataset curation
+  - prompt / model / runtime generalization risk
+  - calibration drift
+  - harder correctness and interpretability review
+- Practical recommendation:
+  - keep the controller interpretable and cost-model driven for now
+  - only try a tiny MLP scorer after the calibrated expected-cost baseline
+    clearly plateaus
+
+## 2026-03-23 Expected-Cost Controller Semantics Addendum
+
+- Re-read the round-level controller math against the acceptance calibration artifact
+  semantics.
+- Confirmed that the calibration artifact stores cumulative / joint acceptance-style
+  probabilities by step, not conditional survival probabilities.
+- Upgraded `src/specdec/decoder.py` so the round controller now:
+  - treats observed and future step probabilities as cumulative
+  - clamps future cumulative acceptance probabilities to be monotone non-increasing
+  - computes expected emitted tokens from cumulative rejection mass directly
+- Added dedicated regression tests for:
+  - cumulative expected-emitted-token math
+  - clamping future acceptance estimates against the previous cumulative probability
+- Validation:
+  - `pytest`
+    - pass
+  - `ruff check src/specdec tests`
+    - pass
+- New real-model compare artifact:
+  - `outputs/analysis/controller_compare/benchmark_proposal_policy_compare_20260323_022748_249484.json`
+- Real-model read-back on the maintained SmolLM2 path:
+  - heuristic:
+    - `~2.3651 s`
+    - `target_calls = 29`
+    - `draft_calls = 41`
+    - `acceptance = 90.24%`
+  - upgraded `best_total_score` controller:
+    - `~2.3773 s`
+    - `target_calls = 27`
+    - `draft_calls = 43`
+    - `acceptance = 88.37%`
+- Main interpretation:
+  - the controller is now more semantically aligned with the calibration data and
+    more directly expected-cost based
+  - it does reduce target verifies further
+  - but on this maintained runtime stack, the saved target work is still eaten back
+    by extra draft work often enough that heuristic remains the safer wall-clock
+    baseline

@@ -686,6 +686,86 @@ def test_round_level_cost_model_controller_can_discount_future_prior_with_observ
     assert with_quality_signal.quality_adjustment < 0.0
 
 
+def test_round_level_expected_emitted_tokens_uses_cumulative_acceptance_probabilities(
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+
+    expected_emitted_tokens = decoder._expected_round_emitted_tokens(
+        cumulative_accept_probabilities=[0.8, 0.4],
+        total_length=2,
+        remaining_generation_budget=4,
+    )
+
+    assert expected_emitted_tokens == pytest.approx(2.2)
+
+
+def test_round_level_future_accept_probability_clamps_to_previous_cumulative_probability(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(5):
+        builder.add_next_step_example(
+            observed_gap=8.0,
+            next_step_accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+        )
+    calibration_path = tmp_path / "acceptance_monotonic.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_draft_append_ms=1.0,
+            proposal_cost_model_future_token_value_ms=10.0,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+            proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+
+    future_accept_probability, _ = (
+        decoder._estimate_round_level_future_accept_probability_from_observed_gap(
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+            observed_gap=8.0,
+            future_step_index=2,
+            previous_cumulative_accept_probability=0.4,
+        )
+    )
+
+    assert future_accept_probability == pytest.approx(0.4)
+
+
 def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mode(
     tmp_path,
 ) -> None:
@@ -784,6 +864,94 @@ def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mo
     assert greedy_marginal_plan.round_selection_mode == "greedy_marginal"
     assert greedy_marginal_plan.best_score_ms == greedy_marginal_plan.stop_score_ms
     assert greedy_marginal_plan.marginal_future_accept_probability < 0.5
+
+
+def test_expected_round_emitted_tokens_uses_cumulative_acceptance_probabilities() -> None:
+    draft, target = _build_identical_batched_count_models()
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=2,
+            max_new_tokens=4,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+
+    expected_emitted_tokens = decoder._expected_round_emitted_tokens(
+        cumulative_accept_probabilities=[0.8, 0.4],
+        total_length=2,
+        remaining_generation_budget=4,
+    )
+
+    # Reject at step 1 with probability 0.2, reject at step 2 with probability
+    # 0.8 - 0.4 = 0.4, and fully accept both proposal tokens with probability 0.4.
+    assert expected_emitted_tokens == pytest.approx(2.2)
+
+
+def test_round_level_future_accept_probability_from_observed_gap_is_clamped(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(5):
+        builder.add_example(
+            gap=8.0,
+            accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            step_index=2,
+        )
+        builder.add_next_step_example(
+            observed_gap=8.0,
+            next_step_accepted=True,
+            layer_variant_label=draft.model_name,
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+        )
+    calibration_path = tmp_path / "acceptance_cumulative_clamp.json"
+    calibration_path.write_text(
+        json.dumps(builder.build_payload(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            gamma=3,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_draft_append_ms=1.0,
+            proposal_cost_model_future_token_value_ms=25.0,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0, 0.0],
+            proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+            max_new_tokens=6,
+            target_verify_mode="cached_batched",
+        ),
+        sampling_config=SamplingConfig(strategy="greedy"),
+        seed=7,
+    )
+
+    future_accept_probability, _ = (
+        decoder._estimate_round_level_future_accept_probability_from_observed_gap(
+            previous_round_state_label="after_full_accept",
+            observed_step_index=1,
+            observed_gap=8.0,
+            future_step_index=2,
+            previous_cumulative_accept_probability=0.25,
+        )
+    )
+
+    assert future_accept_probability == pytest.approx(0.25)
 
 
 def test_round_level_cost_model_after_full_accept_guardrail_preserves_correctness_and_marks_traces(
