@@ -565,3 +565,62 @@
   - `proposal_cost_model_future_token_value_ms`
   - verify-cost inputs
   - joint search with draft-shaping knobs
+
+## Session: 2026-03-22 Shared Proposal-Policy Compare And Retune
+
+### Actions taken
+- Added a new shared-process interleaved compare runner for:
+  - `target_only`
+  - `heuristic`
+  - `round_controller`
+- Added a matching CLI entry:
+  - `benchmark-proposal-policy-compare-config`
+- Added validation so the two input configs must match on shared benchmark context:
+  - models
+  - prompt
+  - sampling
+  - `gamma`
+  - `max_new_tokens`
+  - target verify mode
+  - and related round-shape settings
+- Added unit tests for:
+  - compare payload construction
+  - shared-setting mismatch rejection
+- Ran real-model compare on:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_heuristic_gap_1_0.yaml`
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_20260322.yaml`
+- Ran a real-model sweep over:
+  - `proposal_cost_model_future_token_value_ms`
+  - values:
+    - `40.0`
+    - `45.0`
+    - `50.89`
+    - `55.0`
+- Ran a second confirmation compare for the best sweep point.
+
+### Main artifacts
+- `outputs/benchmarks/benchmark_proposal_policy_compare_20260322_211545_468501.json`
+- `outputs/analysis/proposal_policy_sweep/proposal_policy_future_value_sweep_20260322_211904.json`
+- `outputs/benchmarks/benchmark_proposal_policy_compare_20260322_212033_580629.json`
+
+### Outcome
+- We now have an apples-to-apples compare harness for policy experiments.
+- Under the first 5-run compare:
+  - heuristic was still slightly faster than the original post-fix controller point
+- The controller was then retuned with the new harness.
+- Best observed point in this round:
+  - `proposal_cost_model_future_token_value_ms = 40.0`
+- Confirmation run at that point:
+  - tuned controller was slightly faster than heuristic
+  - tuned controller was also slightly faster than target-only
+- Saved the tuned config to:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_tuned_fv40_20260322.yaml`
+
+### Updated next-step framing
+- The controller is now in the tuneable zone rather than the broken zone.
+- Next useful work should focus on model quality vs cost rather than a single scalar:
+  - calibrate richer acceptance features
+  - or jointly tune:
+    - `future_token_value_ms`
+    - verify-cost schedule
+    - draft runtime shaping knobs

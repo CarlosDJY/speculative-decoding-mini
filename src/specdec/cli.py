@@ -21,6 +21,7 @@ from .benchmarking import (
     benchmark_transformers_draft_layer_sweep_config,
     benchmark_transformers_gamma_sweep_config,
     benchmark_transformers_logit_gap_compare_config,
+    benchmark_transformers_proposal_policy_compare_configs,
     benchmark_transformers_round_gating_compare_config,
     calibrate_transformers_acceptance_model_config,
     profile_transformers_config,
@@ -611,6 +612,101 @@ def benchmark_round_gating_compare_config(
     acceptance_delta = effect["acceptance_rate_delta_after_correction_on_vs_off"]
     effect_table.add_row(
         "Acceptance Delta On vs Off",
+        "N/A" if acceptance_delta is None else f"{acceptance_delta:.6f}",
+    )
+
+    console.print(table)
+    console.print(effect_table)
+    console.print(f"Saved benchmark JSON to: {output_path}")
+    console.print_json(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("benchmark-proposal-policy-compare-config")
+def benchmark_proposal_policy_compare_config(
+    heuristic_config: Annotated[Path, typer.Option(help="Heuristic YAML config file.")],
+    round_controller_config: Annotated[
+        Path, typer.Option(help="Round-controller YAML config file.")
+    ],
+    warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
+        "outputs/benchmarks"
+    ),
+) -> None:
+    heuristic = load_transformers_run_config(heuristic_config)
+    round_controller = load_transformers_run_config(round_controller_config)
+    payload, output_path = benchmark_transformers_proposal_policy_compare_configs(
+        heuristic,
+        round_controller,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        output_dir=output_dir,
+    )
+
+    table = Table(title="Proposal-Policy Compare Summary")
+    table.add_column("Scenario")
+    table.add_column("Wall Time (s)")
+    table.add_column("Tokens/s")
+    table.add_column("Target Calls")
+    table.add_column("Draft Calls")
+    table.add_column("Acceptance")
+    table.add_column("Tok/Target Call")
+    table.add_column("Peak GPU GB")
+
+    target_only = payload["target_only"]
+    target_peak = (
+        "N/A"
+        if target_only["peak_gpu_memory_gb"] is None
+        else f'{target_only["peak_gpu_memory_gb"]:.3f}'
+    )
+    table.add_row(
+        "target_only",
+        f'{target_only["wall_time_sec"]:.3f}',
+        f'{target_only["tokens_per_sec"]:.3f}',
+        str(target_only["target_model_calls"]),
+        str(target_only["draft_model_calls"]),
+        "N/A",
+        f'{target_only["tokens_per_target_call"]:.3f}',
+        target_peak,
+    )
+
+    for variant_name, run in payload["speculative_by_variant"].items():
+        acceptance = "N/A" if run["acceptance_rate"] is None else f'{run["acceptance_rate"]:.2%}'
+        peak = "N/A" if run["peak_gpu_memory_gb"] is None else f'{run["peak_gpu_memory_gb"]:.3f}'
+        table.add_row(
+            variant_name,
+            f'{run["wall_time_sec"]:.3f}',
+            f'{run["tokens_per_sec"]:.3f}',
+            str(run["target_model_calls"]),
+            str(run["draft_model_calls"]),
+            acceptance,
+            f'{run["tokens_per_target_call"]:.3f}',
+            peak,
+        )
+
+    effect = payload["round_controller_vs_heuristic"]
+    effect_table = Table(title="Round-Controller vs Heuristic")
+    effect_table.add_column("Metric")
+    effect_table.add_column("Value")
+    effect_table.add_row(
+        "Wall Time Saved By Controller (s)",
+        f'{effect["wall_time_sec_saved_by_round_controller"]:.6f}',
+    )
+    effect_table.add_row(
+        "Tokens/s Ratio Controller vs Heuristic",
+        f'{effect["tokens_per_sec_ratio_round_controller_vs_heuristic"]:.6f}',
+    )
+    effect_table.add_row(
+        "Target Calls Saved By Controller",
+        str(effect["target_model_calls_saved_by_round_controller"]),
+    )
+    effect_table.add_row(
+        "Draft Calls Added By Controller",
+        str(effect["draft_model_calls_added_by_round_controller"]),
+    )
+    acceptance_delta = effect["acceptance_rate_delta_round_controller_vs_heuristic"]
+    effect_table.add_row(
+        "Acceptance Delta Controller vs Heuristic",
         "N/A" if acceptance_delta is None else f"{acceptance_delta:.6f}",
     )
 

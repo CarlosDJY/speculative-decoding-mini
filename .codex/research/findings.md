@@ -2620,3 +2620,126 @@
   - heuristic and controller were not compared inside one shared-process
     three-way run in this round, so controller-vs-heuristic should still be
     treated as directionally improved rather than fully settled.
+
+## 2026-03-22 Shared-Process Heuristic vs Round-Controller Compare
+
+- Added a new benchmark path that compares:
+  - `target_only`
+  - `heuristic`
+  - `round_controller`
+  inside one shared-process interleaved schedule.
+- Engineering additions:
+  - `src/specdec/benchmarking.py`
+    - `benchmark_transformers_proposal_policy_compare_configs(...)`
+    - shared-setting validation between the two configs
+    - summary effect payload:
+      - `round_controller_vs_heuristic`
+  - `src/specdec/cli.py`
+    - new command:
+      - `benchmark-proposal-policy-compare-config`
+  - `tests/test_benchmarking.py`
+    - payload regression coverage
+    - shared-setting validation coverage
+- Validation:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests/test_benchmarking.py tests/test_acceptance.py tests/test_decoder_greedy.py`
+    - pass
+
+### Compare artifact
+
+- `outputs/benchmarks/benchmark_proposal_policy_compare_20260322_211545_468501.json`
+
+### Noise-reduced read-back (`repeat_runs = 5`)
+
+- target-only:
+  - `~1.715 s`
+- heuristic:
+  - `~1.674 s`
+  - `target_calls = 29`
+  - `draft_calls = 41`
+  - `acceptance ~= 90.24%`
+- round-controller (`future_token_value_ms = 50.89`):
+  - `~1.696 s`
+  - `target_calls = 27`
+  - `draft_calls = 44`
+  - `acceptance ~= 88.64%`
+
+### Interpretation
+
+- After the future-step prior fix, the calibrated round-controller is now clearly in
+  the same performance band as the heuristic.
+- But under the new apples-to-apples shared-process compare, the current
+  `future_token_value_ms = 50.89` controller point is still slightly slower than
+  the heuristic:
+  - about `+0.0218 s`
+  - with `2` fewer target calls
+  - but `3` extra draft calls
+- So the controller is no longer structurally broken; it now looks tuneable.
+
+## 2026-03-22 Future-Token-Value Retune After Controller Fix
+
+- Used the new shared-process proposal-policy compare runner to resweep:
+  - `proposal_cost_model_future_token_value_ms`
+- Sweep summary artifact:
+  - `outputs/analysis/proposal_policy_sweep/proposal_policy_future_value_sweep_20260322_211904.json`
+- Per-point compare artifacts:
+  - `outputs/analysis/proposal_policy_sweep/benchmark_proposal_policy_compare_20260322_211731_333685.json`
+  - `outputs/analysis/proposal_policy_sweep/benchmark_proposal_policy_compare_20260322_211759_196633.json`
+  - `outputs/analysis/proposal_policy_sweep/benchmark_proposal_policy_compare_20260322_211827_309878.json`
+  - `outputs/analysis/proposal_policy_sweep/benchmark_proposal_policy_compare_20260322_211904_251612.json`
+
+### Sweep read-back
+
+- `future_token_value_ms = 55.0`
+  - too aggressive again
+  - `draft_calls = 49`
+  - wall-clock fell below target-only
+- `future_token_value_ms = 45.0`
+  - still slightly slower than heuristic
+  - remained comfortably above target-only
+- `future_token_value_ms = 50.89`
+  - similar regime to the original post-fix controller point
+- `future_token_value_ms = 40.0`
+  - best result in this sweep
+  - controller collapsed back toward the heuristic draft-call budget:
+    - `draft_calls = 41`
+  - but with a slightly different tradeoff:
+    - `target_calls = 31`
+    - `acceptance ~= 82.93%`
+
+### Confirmation run for the tuned point
+
+- Confirmation artifact:
+  - `outputs/benchmarks/benchmark_proposal_policy_compare_20260322_212033_580629.json`
+- Using `future_token_value_ms = 40.0` and `repeat_runs = 5`:
+  - target-only:
+    - `~1.739 s`
+  - heuristic:
+    - `~1.718 s`
+  - tuned round-controller:
+    - `~1.711 s`
+- Controller vs heuristic at the tuned point:
+  - wall-clock saved:
+    - `~0.0063 s`
+  - tokens/s ratio:
+    - `~1.0025x`
+  - draft calls:
+    - equal at `41`
+  - target calls:
+    - controller is now higher (`31` vs `29`)
+
+### Updated interpretation
+
+- The calibrated controller can now be tuned into the same or slightly better
+  wall-clock regime as the heuristic on this maintained stack.
+- The current best point is not “strictly dominates heuristic”; it trades:
+  - slightly better wall-clock / tokens-per-second
+  - for:
+    - more target calls
+    - lower acceptance
+- This is still useful:
+  - it proves the controller is not just correctness-safe but also tuneable on real
+    hardware once the future-step prior is fixed.
+- New saved config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_tuned_fv40_20260322.yaml`

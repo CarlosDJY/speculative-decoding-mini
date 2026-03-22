@@ -572,6 +572,215 @@ def benchmark_transformers_round_gating_compare_config(
     return payload, output_path
 
 
+def benchmark_transformers_proposal_policy_compare_configs(
+    heuristic_config: TransformersRunConfig,
+    round_controller_config: TransformersRunConfig,
+    *,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    shared_config = _validate_proposal_policy_compare_configs(
+        heuristic_config=heuristic_config,
+        round_controller_config=round_controller_config,
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(shared_config.draft_model)
+    target = HFModelAdapter.from_pretrained(shared_config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(shared_config.prompt)
+
+    decoders = {
+        "heuristic": SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=heuristic_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        ),
+        "round_controller": SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=round_controller_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        ),
+    }
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=shared_config.decode,
+                sampling_config=shared_config.sampling,
+                seed=shared_config.seed,
+            ),
+        ),
+        *[
+            BenchmarkScenarioDefinition(
+                name=f"speculative_{variant_name}",
+                mode="speculative",
+                run_once=lambda decoder=decoder: decoder.generate(
+                    prompt_ids,
+                    collect_traces=False,
+                ),
+            )
+            for variant_name, decoder in decoders.items()
+        ],
+    ]
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        target_only_first = interleaved.first_results["target_only"]
+        speculative_by_variant: dict[str, dict] = {}
+        speculative_runs_by_variant: dict[str, list[dict]] = {}
+        speculative_stats_by_variant: dict[str, dict] = {}
+        comparison_by_variant: dict[str, dict] = {}
+        correctness_by_variant: dict[str, dict] = {}
+
+        for variant_name in decoders:
+            scenario_key = f"speculative_{variant_name}"
+            scenario = interleaved.scenarios[scenario_key]
+            speculative_by_variant[variant_name] = asdict(scenario.summary)
+            speculative_runs_by_variant[variant_name] = [
+                asdict(run) for run in scenario.runs
+            ]
+            speculative_stats_by_variant[variant_name] = {
+                "wall_time_std_sec": scenario.wall_time_std_sec,
+                "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            }
+            comparison_by_variant[variant_name] = asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only.summary,
+                    speculative=scenario.summary,
+                )
+            )
+            correctness_by_variant[variant_name] = asdict(
+                _build_correctness(
+                    target,
+                    target_only_first,
+                    interleaved.first_results[scenario_key],
+                )
+            )
+
+        heuristic = interleaved.scenarios["speculative_heuristic"].summary
+        round_controller = interleaved.scenarios["speculative_round_controller"].summary
+
+        payload = {
+            "config": {
+                "runtime": shared_config.runtime,
+                "prompt": shared_config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": shared_config.decode.gamma,
+                **_shared_generation_config_payload(shared_config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    shared_config.decode
+                ),
+                "draft_model": shared_config.draft_model.model_name,
+                "target_model": shared_config.target_model.model_name,
+                "draft_cache_implementation": shared_config.draft_model.cache_implementation,
+                "draft_compile_enabled": shared_config.draft_model.compile_enabled,
+                "draft_compile_backend": shared_config.draft_model.compile_backend,
+                "draft_compile_mode": shared_config.draft_model.compile_mode,
+                "target_cache_implementation": shared_config.target_model.cache_implementation,
+                "target_compile_enabled": shared_config.target_model.compile_enabled,
+                "target_compile_backend": shared_config.target_model.compile_backend,
+                "target_compile_mode": shared_config.target_model.compile_mode,
+                "comparison_variants": ["heuristic", "round_controller"],
+                "measurement_style": (
+                    "single_process_shared_models_interleaved_proposal_policy_compare"
+                ),
+            },
+            "variant_decode_configs": {
+                "heuristic": {
+                    "proposal_logit_gap_threshold": (
+                        heuristic_config.decode.proposal_logit_gap_threshold
+                    ),
+                    "proposal_logit_gap_start_step": (
+                        heuristic_config.decode.proposal_logit_gap_start_step
+                    ),
+                    "proposal_cost_model_controller": (
+                        heuristic_config.decode.proposal_cost_model_controller
+                    ),
+                },
+                "round_controller": {
+                    "proposal_cost_model_controller": (
+                        round_controller_config.decode.proposal_cost_model_controller
+                    ),
+                    "proposal_cost_model_mode": (
+                        round_controller_config.decode.proposal_cost_model_mode
+                    ),
+                    "proposal_cost_model_draft_append_ms": (
+                        round_controller_config.decode.proposal_cost_model_draft_append_ms
+                    ),
+                    "proposal_cost_model_future_token_value_ms": (
+                        round_controller_config.decode.proposal_cost_model_future_token_value_ms
+                    ),
+                    "proposal_cost_model_target_verify_ms": (
+                        round_controller_config.decode.proposal_cost_model_target_verify_ms
+                    ),
+                    "proposal_cost_model_target_verify_ms_by_proposal_length": (
+                        round_controller_config.decode.proposal_cost_model_target_verify_ms_by_proposal_length
+                    ),
+                    "proposal_cost_model_acceptance_calibration_path": (
+                        round_controller_config.decode.proposal_cost_model_acceptance_calibration_path
+                    ),
+                    "proposal_cost_model_gap_logit_midpoint": (
+                        round_controller_config.decode.proposal_cost_model_gap_logit_midpoint
+                    ),
+                    "proposal_cost_model_gap_logit_scale": (
+                        round_controller_config.decode.proposal_cost_model_gap_logit_scale
+                    ),
+                    "proposal_cost_model_margin_ms": (
+                        round_controller_config.decode.proposal_cost_model_margin_ms
+                    ),
+                },
+            },
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "speculative_by_variant": speculative_by_variant,
+            "speculative_runs_by_variant": speculative_runs_by_variant,
+            "speculative_stats_by_variant": speculative_stats_by_variant,
+            "comparison_by_variant": comparison_by_variant,
+            "correctness_by_variant": correctness_by_variant,
+            "round_controller_vs_heuristic": _build_round_controller_effect_vs_heuristic(
+                heuristic=heuristic,
+                round_controller=round_controller,
+            ),
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_proposal_policy_compare",
+    )
+    return payload, output_path
+
+
 def benchmark_transformers_draft_layer_sweep_config(
     config: TransformersRunConfig,
     *,
@@ -2075,6 +2284,76 @@ def _build_round_gating_compare_variant_decode_configs(
     }
 
 
+def _validate_proposal_policy_compare_configs(
+    *,
+    heuristic_config: TransformersRunConfig,
+    round_controller_config: TransformersRunConfig,
+) -> TransformersRunConfig:
+    if heuristic_config.sampling.strategy != "greedy":
+        raise ValueError(
+            "Proposal-policy compare benchmark currently supports only greedy decoding."
+        )
+    if round_controller_config.sampling.strategy != "greedy":
+        raise ValueError(
+            "Proposal-policy compare benchmark currently supports only greedy decoding."
+        )
+    if heuristic_config.decode.proposal_logit_gap_threshold is None:
+        raise ValueError(
+            "Heuristic config must enable decode.proposal_logit_gap_threshold for "
+            "proposal-policy compare."
+        )
+    if heuristic_config.decode.proposal_cost_model_controller:
+        raise ValueError(
+            "Heuristic config must not enable decode.proposal_cost_model_controller."
+        )
+    if not round_controller_config.decode.proposal_cost_model_controller:
+        raise ValueError(
+            "Round-controller config must enable decode.proposal_cost_model_controller."
+        )
+
+    mismatches: list[str] = []
+    if heuristic_config.runtime != round_controller_config.runtime:
+        mismatches.append("runtime")
+    if heuristic_config.draft_model != round_controller_config.draft_model:
+        mismatches.append("draft_model")
+    if heuristic_config.target_model != round_controller_config.target_model:
+        mismatches.append("target_model")
+    if heuristic_config.prompt != round_controller_config.prompt:
+        mismatches.append("prompt")
+    if heuristic_config.sampling != round_controller_config.sampling:
+        mismatches.append("sampling")
+    if heuristic_config.seed != round_controller_config.seed:
+        mismatches.append("seed")
+
+    shared_decode_fields = [
+        "gamma",
+        "adaptive_gamma_min",
+        "adaptive_gamma_max",
+        "max_new_tokens",
+        "stop_on_eos",
+        "target_verify_mode",
+        "round_single_step_after_correction",
+        "round_single_step_logit_gap_threshold",
+        "round_single_step_after_zero_accept_rounds",
+        "round_single_step_after_low_accept_rounds",
+        "round_single_step_low_accept_max_accepted_tokens",
+        "round_single_step_cooldown_rounds",
+    ]
+    for field_name in shared_decode_fields:
+        if (
+            getattr(heuristic_config.decode, field_name)
+            != getattr(round_controller_config.decode, field_name)
+        ):
+            mismatches.append(f"decode.{field_name}")
+
+    if mismatches:
+        raise ValueError(
+            "Proposal-policy compare requires matching shared settings across "
+            f"configs: {', '.join(mismatches)}."
+        )
+    return heuristic_config
+
+
 def _build_draft_layer_sweep_variant_model_configs(
     draft_model_config: HFModelConfig,
     *,
@@ -2162,6 +2441,41 @@ def _build_round_gating_effect_vs_off(
             else round(
                 after_correction_on.acceptance_rate
                 - after_correction_off.acceptance_rate,
+                6,
+            )
+        ),
+    }
+
+
+def _build_round_controller_effect_vs_heuristic(
+    *,
+    heuristic: BenchmarkRunResult,
+    round_controller: BenchmarkRunResult,
+) -> dict[str, float | int | None]:
+    return {
+        "wall_time_sec_saved_by_round_controller": round(
+            heuristic.wall_time_sec - round_controller.wall_time_sec,
+            6,
+        ),
+        "tokens_per_sec_ratio_round_controller_vs_heuristic": round(
+            (
+                round_controller.tokens_per_sec / heuristic.tokens_per_sec
+                if heuristic.tokens_per_sec > 0
+                else 0.0
+            ),
+            6,
+        ),
+        "target_model_calls_saved_by_round_controller": (
+            heuristic.target_model_calls - round_controller.target_model_calls
+        ),
+        "draft_model_calls_added_by_round_controller": (
+            round_controller.draft_model_calls - heuristic.draft_model_calls
+        ),
+        "acceptance_rate_delta_round_controller_vs_heuristic": (
+            None
+            if heuristic.acceptance_rate is None or round_controller.acceptance_rate is None
+            else round(
+                round_controller.acceptance_rate - heuristic.acceptance_rate,
                 6,
             )
         ),
