@@ -23,6 +23,8 @@ from .forward_breakdown import forward_breakdown_scope
 from .learned_controller import (
     LearnedRoundControllerArtifact,
     build_learned_round_controller_feature_dict,
+    build_learned_round_controller_total_length_candidate_infos,
+    build_learned_round_controller_total_length_feature_dict,
 )
 from .metrics import MetricsTracker
 from .profiling import profile_block, profiled
@@ -98,12 +100,31 @@ class SpeculativeDecoder:
             artifact_path = self.decode_config.proposal_cost_model_learned_controller_path
             if artifact_path is None:
                 raise ValueError(
-                    "decode.proposal_cost_model_round_selection_mode='learned_binary' "
+                    "decode.proposal_cost_model_round_selection_mode in "
+                    "{'learned_binary', 'learned_total_length'} "
                     "requires a learned controller artifact path."
                 )
             self._learned_round_controller_artifact = LearnedRoundControllerArtifact.load(
                 artifact_path
             )
+            selection_mode = self.decode_config.proposal_cost_model_round_selection_mode
+            prediction_mode = self._learned_round_controller_artifact.prediction_mode
+            if (
+                selection_mode == "learned_binary"
+                and prediction_mode != "binary_continue_probability"
+            ):
+                raise ValueError(
+                    "decode.proposal_cost_model_round_selection_mode='learned_binary' "
+                    "requires a binary continue artifact."
+                )
+            if (
+                selection_mode == "learned_total_length"
+                and prediction_mode != "candidate_utility_ms"
+            ):
+                raise ValueError(
+                    "decode.proposal_cost_model_round_selection_mode="
+                    "'learned_total_length' requires a candidate-utility artifact."
+                )
         if (
             self.decode_config.round_single_step_logit_gap_threshold is not None
             and self.sampling_config.strategy != "greedy"
@@ -866,7 +887,8 @@ class SpeculativeDecoder:
 
     def _uses_learned_round_level_cost_model_controller(self) -> bool:
         return self._uses_round_level_cost_model_controller() and (
-            self.decode_config.proposal_cost_model_round_selection_mode == "learned_binary"
+            self.decode_config.proposal_cost_model_round_selection_mode
+            in {"learned_binary", "learned_total_length"}
         )
 
     def _proposal_cost_model_low_accept_max(self) -> int:
@@ -1289,6 +1311,93 @@ class SpeculativeDecoder:
             continue_probability,
         )
 
+    def _select_learned_total_length_round_level_cost_model_plan(
+        self,
+        *,
+        observed_proposal_logit_gaps: Sequence[float],
+        observed_cumulative_accept_probabilities: Sequence[float],
+        proposal_length_cap: int,
+        remaining_generation_budget: int,
+        previous_round_state_label: str,
+        quality_adjustment: float,
+    ) -> tuple[int, float, float, str | None]:
+        artifact = self._learned_round_controller_artifact
+        if artifact is None:
+            raise RuntimeError(
+                "Round-level learned controller is missing a loaded artifact."
+            )
+        if self._acceptance_calibration_model is None:
+            raise RuntimeError(
+                "Round-level learned total-length controller requires a loaded "
+                "acceptance calibration."
+            )
+
+        observed_count = len(observed_cumulative_accept_probabilities)
+        candidate_infos, _ = build_learned_round_controller_total_length_candidate_infos(
+            observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+            observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
+            proposal_length_cap=proposal_length_cap,
+            remaining_generation_budget=remaining_generation_budget,
+            previous_round_state_label=previous_round_state_label,
+            quality_adjustment=quality_adjustment,
+            acceptance_calibration_model=self._acceptance_calibration_model,
+            draft_layer_variant_label=self._draft_layer_variant_label,
+            decode_config=self.decode_config,
+        )
+        if not candidate_infos:
+            raise RuntimeError(
+                "Expected at least one candidate when selecting learned total length."
+            )
+
+        stop_candidate_baseline_score_ms = next(
+            candidate_info.baseline_score_ms
+            for candidate_info in candidate_infos
+            if candidate_info.total_length == observed_count
+        )
+        acceptance_context_key = self._resolve_acceptance_context_key(
+            previous_round_state_label=previous_round_state_label,
+        )
+        scored_candidates: list[tuple[int, float]] = []
+        stop_score_ms: float | None = None
+        for candidate_info in candidate_infos:
+            feature_dict = build_learned_round_controller_total_length_feature_dict(
+                observed_proposal_logit_gaps=[float(gap) for gap in observed_proposal_logit_gaps],
+                observed_count=observed_count,
+                proposal_length_cap=proposal_length_cap,
+                remaining_generation_budget=remaining_generation_budget,
+                previous_round_state_label=previous_round_state_label,
+                observed_cumulative_accept_probabilities=list(
+                    observed_cumulative_accept_probabilities
+                ),
+                quality_adjustment=quality_adjustment,
+                candidate_total_length=candidate_info.total_length,
+                candidate_cumulative_accept_probabilities=(
+                    candidate_info.cumulative_accept_probabilities
+                ),
+                candidate_expected_emitted_tokens=candidate_info.expected_emitted_tokens,
+                candidate_verify_cost_ms=candidate_info.verify_cost_ms,
+                candidate_baseline_score_ms=candidate_info.baseline_score_ms,
+                stop_candidate_baseline_score_ms=stop_candidate_baseline_score_ms,
+            )
+            predicted_utility_ms = artifact.predict_candidate_utility_ms(feature_dict)
+            scored_candidates.append((candidate_info.total_length, predicted_utility_ms))
+            if candidate_info.total_length == observed_count:
+                stop_score_ms = predicted_utility_ms
+
+        if stop_score_ms is None:
+            raise RuntimeError("Learned total-length candidates must include stop length.")
+
+        selected_total_length, best_score_ms = max(
+            scored_candidates,
+            key=lambda item: (item[1], -item[0]),
+        )
+        return (
+            selected_total_length,
+            best_score_ms,
+            stop_score_ms,
+            acceptance_context_key,
+        )
+
     def _estimate_round_level_future_accept_probability_from_observed_gap(
         self,
         *,
@@ -1399,6 +1508,22 @@ class SpeculativeDecoder:
                 previous_round_state_label=previous_round_state_label,
                 stop_score_ms=stop_score_ms,
             )
+        elif round_selection_mode == "learned_total_length":
+            (
+                selected_total_length,
+                best_score_ms,
+                stop_score_ms,
+                future_acceptance_context_key,
+            ) = self._select_learned_total_length_round_level_cost_model_plan(
+                observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
+                proposal_length_cap=proposal_length_cap,
+                remaining_generation_budget=remaining_generation_budget,
+                previous_round_state_label=previous_round_state_label,
+                quality_adjustment=quality_adjustment,
+            )
+            if acceptance_context_key is None:
+                acceptance_context_key = future_acceptance_context_key
         elif round_selection_mode == "greedy_marginal":
             (
                 selected_total_length,

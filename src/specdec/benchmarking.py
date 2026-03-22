@@ -15,6 +15,7 @@ import torch
 
 from .acceptance import (
     GapAcceptanceCalibrationBuilder,
+    GapAcceptanceCalibrationModel,
     resolve_draft_layer_variant_label,
 )
 from .adapters.hf import HFModelAdapter
@@ -25,7 +26,10 @@ from .learned_controller import (
     LearnedRoundControllerModelType,
     build_learned_round_controller_dataset_payload,
     build_learned_round_controller_examples,
+    build_learned_round_controller_total_length_dataset_payload,
+    build_learned_round_controller_total_length_examples,
     fit_learned_round_controller,
+    fit_learned_round_controller_total_length,
 )
 from .probing import probe_hf_session_forward_breakdown
 from .profiling import profiling_session
@@ -1793,6 +1797,13 @@ def fit_transformers_learned_round_controller_config(
         raise ValueError("warmup_runs must be >= 0")
     if repeat_runs <= 0:
         raise ValueError("repeat_runs must be > 0")
+    round_selection_mode = config.decode.proposal_cost_model_round_selection_mode
+    if round_selection_mode not in {"learned_binary", "learned_total_length"}:
+        raise ValueError(
+            "fit_transformers_learned_round_controller_config requires "
+            "decode.proposal_cost_model_round_selection_mode to be one of: "
+            "learned_binary, learned_total_length."
+        )
 
     prompt_texts = [prompt.strip() for prompt in (prompts or [config.prompt]) if prompt.strip()]
     if not prompt_texts:
@@ -1818,6 +1829,7 @@ def fit_transformers_learned_round_controller_config(
     )
     collected_results: list[GenerationResult] = []
     per_prompt_summary: dict[str, dict[str, object]] = {}
+    draft_layer_variant_label = resolve_draft_layer_variant_label(draft)
 
     try:
         for prompt_index, prompt_text in enumerate(prompt_texts, start=1):
@@ -1859,26 +1871,60 @@ def fit_transformers_learned_round_controller_config(
         _release_models(draft, target)
 
     eos_token_id = target.eos_token_id
-    examples = build_learned_round_controller_examples(
-        results=collected_results,
-        decode_config=collection_decode_config,
-        eos_token_id=eos_token_id,
-    )
-    artifact = fit_learned_round_controller(
-        examples=examples,
-        model_type=model_type,
-        hidden_dim=hidden_dim,
-        seed=config.seed,
-        epochs=epochs,
-        learning_rate=learning_rate,
-        validation_fraction=validation_fraction,
-    )
+    acceptance_model: GapAcceptanceCalibrationModel | None = None
+    if round_selection_mode == "learned_total_length":
+        calibration_path = collection_decode_config.proposal_cost_model_acceptance_calibration_path
+        if calibration_path is None:
+            raise ValueError(
+                "decode.proposal_cost_model_acceptance_calibration_path is required for "
+                "learned_total_length fitting."
+            )
+        acceptance_model = GapAcceptanceCalibrationModel.load(calibration_path)
+
+    if round_selection_mode == "learned_total_length":
+        examples = build_learned_round_controller_total_length_examples(
+            results=collected_results,
+            decode_config=collection_decode_config,
+            eos_token_id=eos_token_id,
+            acceptance_calibration_model=acceptance_model,
+            draft_layer_variant_label=draft_layer_variant_label,
+        )
+        artifact = fit_learned_round_controller_total_length(
+            examples=examples,
+            model_type=model_type,
+            hidden_dim=hidden_dim,
+            seed=config.seed,
+            epochs=epochs,
+            learning_rate=learning_rate,
+            validation_fraction=validation_fraction,
+        )
+    else:
+        examples = build_learned_round_controller_examples(
+            results=collected_results,
+            decode_config=collection_decode_config,
+            eos_token_id=eos_token_id,
+        )
+        artifact = fit_learned_round_controller(
+            examples=examples,
+            model_type=model_type,
+            hidden_dim=hidden_dim,
+            seed=config.seed,
+            epochs=epochs,
+            learning_rate=learning_rate,
+            validation_fraction=validation_fraction,
+        )
 
     timestamp_text = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dataset_payload = build_learned_round_controller_dataset_payload(
-        examples=examples,
-        model_type=model_type,
-    )
+    if round_selection_mode == "learned_total_length":
+        dataset_payload = build_learned_round_controller_total_length_dataset_payload(
+            examples=examples,
+            model_type=model_type,
+        )
+    else:
+        dataset_payload = build_learned_round_controller_dataset_payload(
+            examples=examples,
+            model_type=model_type,
+        )
     dataset_path = _build_unique_json_output_path(
         output_dir=output_dir,
         filename_prefix="learned_round_controller_dataset",
@@ -1900,6 +1946,7 @@ def fit_transformers_learned_round_controller_config(
             "runtime": config.runtime,
             "prompt": config.prompt,
             **_shared_generation_config_payload(config),
+            "round_selection_mode": round_selection_mode,
             "warmup_runs": warmup_runs,
             "repeat_runs": repeat_runs,
             "model_type": model_type,
@@ -1926,6 +1973,7 @@ def fit_transformers_learned_round_controller_config(
         "collection_summary": {
             "generation_count": len(collected_results),
             "example_count": len(examples),
+            "draft_layer_variant_label": draft_layer_variant_label,
             "acceptance_rate_mean": round(
                 _mean(result.metrics.acceptance_rate for result in collected_results),
                 6,

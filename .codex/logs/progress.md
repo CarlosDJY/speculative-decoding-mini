@@ -1279,3 +1279,70 @@
   - this fix did not obviously change the maintained prompt-level macro call counts
   - but it preserves the controller's heuristic lead while removing a modeling
     inconsistency
+
+## 2026-03-23: learned total-length round-level controller
+
+### Actions taken
+
+- Upgraded the learned round controller from:
+  - a binary `k` vs `k + 1` continue / stop classifier
+  - to a true round-level `total_length` selector
+- Expanded the feature set with more direct acceptance / quality signals:
+  - observed cumulative acceptance summaries
+  - observed marginal acceptance summaries
+  - `quality_adjustment`
+  - candidate verify cost
+  - candidate expected emitted tokens
+  - candidate baseline score and gain-vs-stop
+- Added a new artifact prediction mode:
+  - `candidate_utility_ms`
+- Added candidate-level dataset construction and fitting:
+  - one row per `(decision_id, candidate_total_length)`
+- Wired decoder runtime to:
+  - enumerate round candidates
+  - score each candidate with the learned artifact
+  - select the best `total_length` across the whole round
+- Preserved backward compatibility:
+  - existing `learned_binary` mode still works
+
+### Validation
+
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+  - `159 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+  - passed
+
+### Real-model outputs
+
+- Config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_mlp_20260323.yaml`
+- Research note:
+  - `.codex/research/learned_total_length_round_controller_20260323.md`
+- Output summary:
+  - `outputs/analysis/learned_round_controller_total_length_20260323/learned_total_length_real_model_summary.json`
+
+### Result
+
+- Heuristic controller:
+  - `1.4961 s`
+  - `42.79 tok/s`
+  - `29` target calls
+  - `41` draft calls
+- Learned total-length controller:
+  - `1.4515 s`
+  - `44.10 tok/s`
+  - `36` target calls
+  - `35` draft calls
+
+### Interpretation
+
+- This completed the requested modeling upgrade:
+  - acceptance / quality signals are now directly encoded into learned features
+  - runtime is now selecting among full-round candidate lengths
+- On the maintained SmolLM2 path, the learned controller found a slightly faster
+  operating point than the heuristic baseline.
+- The speedup currently comes from reducing draft continuation more aggressively.
+- The remaining limitation is still important:
+  - target verify frequency increased rather than decreased
+  - so this is a real controller upgrade, but not yet the final answer to
+    reducing target-side runtime

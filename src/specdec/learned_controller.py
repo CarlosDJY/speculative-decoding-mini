@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import math
 import random
+from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -10,11 +12,20 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from .acceptance import GapAcceptanceCalibrationModel
 from .config import DecodeConfig
 from .schemas import GenerationResult, RoundTrace
 
 LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE = "learned_round_controller_v1"
 LearnedRoundControllerModelType = Literal["linear", "mlp"]
+LearnedRoundControllerPredictionMode = Literal[
+    "binary_continue_probability",
+    "candidate_utility_ms",
+]
+LearnedRoundControllerObjectiveType = Literal[
+    "binary_continue",
+    "total_length_utility",
+]
 LEARNED_ROUND_CONTROLLER_MAX_ABS_GAP = 12.0
 
 LEARNED_ROUND_CONTROLLER_FEATURE_NAMES = [
@@ -28,6 +39,44 @@ LEARNED_ROUND_CONTROLLER_FEATURE_NAMES = [
     "gap_std",
     "gap_span",
     "gap_trend",
+    "prev_state_is_start",
+    "prev_state_is_after_full_accept",
+    "prev_state_is_after_zero_accept",
+    "prev_state_is_after_low_accept",
+    "prev_state_is_after_partial_accept",
+    "prev_state_is_after_single_step",
+    "prev_state_is_other",
+]
+
+LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES = [
+    "observed_count",
+    "proposal_length_cap",
+    "remaining_generation_budget",
+    "candidate_total_length",
+    "candidate_future_append_calls",
+    "candidate_verify_cost_ms",
+    "candidate_baseline_expected_emitted_tokens",
+    "candidate_baseline_score_ms",
+    "candidate_baseline_gain_vs_stop_ms",
+    "last_gap",
+    "mean_gap",
+    "min_gap",
+    "max_gap",
+    "gap_std",
+    "gap_span",
+    "gap_trend",
+    "observed_last_cumulative_accept_probability",
+    "observed_mean_cumulative_accept_probability",
+    "observed_min_cumulative_accept_probability",
+    "observed_cumulative_accept_probability_trend",
+    "observed_last_marginal_accept_probability",
+    "observed_mean_marginal_accept_probability",
+    "observed_min_marginal_accept_probability",
+    "observed_quality_adjustment",
+    "candidate_last_cumulative_accept_probability",
+    "candidate_mean_cumulative_accept_probability",
+    "candidate_last_marginal_accept_probability",
+    "candidate_mean_marginal_accept_probability",
     "prev_state_is_start",
     "prev_state_is_after_full_accept",
     "prev_state_is_after_zero_accept",
@@ -55,13 +104,49 @@ class LearnedRoundControllerExample:
 
 
 @dataclass(frozen=True)
+class LearnedRoundControllerTotalLengthExample:
+    decision_id: str
+    observed_count: int
+    proposal_length_cap: int
+    remaining_generation_budget: int
+    previous_round_state_label: str
+    prefix_logit_gaps: list[float]
+    observed_cumulative_accept_probabilities: list[float]
+    observed_marginal_accept_probabilities: list[float]
+    quality_adjustment: float
+    candidate_total_length: int
+    candidate_realized_utility_ms: float
+    candidate_baseline_score_ms: float
+    candidate_baseline_gain_vs_stop_ms: float
+    candidate_verify_cost_ms: float
+    candidate_expected_emitted_tokens: float
+    best_total_length_label: int
+    candidate_is_best_label: bool
+    accepted_count_full: int
+    proposed_count_full: int
+    features: dict[str, float]
+
+
+@dataclass(frozen=True)
+class LearnedRoundControllerCandidateInfo:
+    total_length: int
+    cumulative_accept_probabilities: list[float]
+    expected_emitted_tokens: float
+    verify_cost_ms: float
+    baseline_score_ms: float
+
+
+@dataclass(frozen=True)
 class LearnedRoundControllerArtifact:
     artifact_type: str
     model_type: LearnedRoundControllerModelType
     feature_names: list[str]
     feature_means: list[float]
     feature_stds: list[float]
-    threshold: float
+    prediction_mode: LearnedRoundControllerPredictionMode
+    threshold: float | None
+    target_mean: float | None
+    target_std: float | None
     training_summary: dict[str, Any]
     weights: dict[str, Any]
 
@@ -88,12 +173,29 @@ class LearnedRoundControllerArtifact:
             feature_names=list(payload["feature_names"]),
             feature_means=[float(value) for value in payload["feature_means"]],
             feature_stds=[float(value) for value in payload["feature_stds"]],
-            threshold=float(payload["threshold"]),
+            prediction_mode=str(
+                payload.get("prediction_mode", "binary_continue_probability")
+            ),
+            threshold=(
+                None
+                if payload.get("threshold") is None
+                else float(payload["threshold"])
+            ),
+            target_mean=(
+                None
+                if payload.get("target_mean") is None
+                else float(payload["target_mean"])
+            ),
+            target_std=(
+                None
+                if payload.get("target_std") is None
+                else float(payload["target_std"])
+            ),
             training_summary=dict(payload.get("training_summary", {})),
             weights=dict(payload["weights"]),
         )
 
-    def predict_continue_probability(self, feature_dict: dict[str, float]) -> float:
+    def _predict_raw_output(self, feature_dict: dict[str, float]) -> float:
         inputs = [
             _normalize_feature_value(
                 value=float(feature_dict.get(name, 0.0)),
@@ -102,16 +204,27 @@ class LearnedRoundControllerArtifact:
             )
             for index, name in enumerate(self.feature_names)
         ]
-        logit = _forward_model(
-            model_type=self.model_type,
-            inputs=inputs,
-            weights=self.weights,
+        return float(
+            _forward_model(
+                model_type=self.model_type,
+                inputs=inputs,
+                weights=self.weights,
+            )
         )
+
+    def predict_continue_probability(self, feature_dict: dict[str, float]) -> float:
+        if self.prediction_mode != "binary_continue_probability":
+            raise RuntimeError(
+                "predict_continue_probability requires a binary continue artifact."
+            )
+        logit = self._predict_raw_output(feature_dict)
         probability = 1.0 / (1.0 + math.exp(-logit))
         return min(1.0, max(0.0, probability))
 
     def should_continue(self, feature_dict: dict[str, float]) -> tuple[bool, float]:
         probability = self.predict_continue_probability(feature_dict)
+        if self.threshold is None:
+            raise RuntimeError("Binary continue artifacts require a threshold.")
         return probability >= self.threshold, probability
 
     def expected_utility_delta_ms(self, feature_dict: dict[str, float]) -> float:
@@ -119,10 +232,32 @@ class LearnedRoundControllerArtifact:
         positive_mean = self.training_summary.get("positive_utility_delta_ms_mean")
         negative_mean = self.training_summary.get("negative_utility_delta_ms_mean")
         if positive_mean is None or negative_mean is None:
+            if self.threshold is None:
+                return probability
             return probability - self.threshold
         return (probability * float(positive_mean)) + (
             (1.0 - probability) * float(negative_mean)
         )
+
+    def predict_candidate_utility_ms(self, feature_dict: dict[str, float]) -> float:
+        if self.prediction_mode != "candidate_utility_ms":
+            raise RuntimeError(
+                "predict_candidate_utility_ms requires a candidate-utility artifact."
+            )
+        prediction = self._predict_raw_output(feature_dict)
+        if self.target_mean is None or self.target_std is None:
+            return prediction
+        return prediction * float(self.target_std) + float(self.target_mean)
+
+
+@dataclass(frozen=True)
+class _GroupedSelectionMetrics:
+    decision_count: int
+    selection_accuracy: float
+    mean_policy_gain_ms: float
+    mean_oracle_policy_gain_ms: float
+    mean_regret_ms: float
+    mean_selected_utility_ms: float
 
 
 def build_learned_round_controller_feature_dict(
@@ -138,19 +273,15 @@ def build_learned_round_controller_feature_dict(
     if len(observed_proposal_logit_gaps) != observed_count:
         raise ValueError("Expected one observed proposal logit gap per observed step.")
     sanitized_gaps = [_sanitize_gap_value(gap) for gap in observed_proposal_logit_gaps]
-
-    last_gap = float(sanitized_gaps[-1])
-    mean_gap = sum(sanitized_gaps) / len(sanitized_gaps)
-    min_gap = min(sanitized_gaps)
-    max_gap = max(sanitized_gaps)
-    gap_variance = (
-        sum((gap - mean_gap) ** 2 for gap in sanitized_gaps)
-        / len(sanitized_gaps)
-    )
-    gap_std = math.sqrt(gap_variance)
-    gap_span = max_gap - min_gap
-    gap_trend = last_gap - float(sanitized_gaps[0])
-
+    (
+        last_gap,
+        mean_gap,
+        min_gap,
+        max_gap,
+        gap_std,
+        gap_span,
+        gap_trend,
+    ) = _summarize_gap_features(sanitized_gaps)
     state_features = _state_feature_flags(previous_round_state_label)
     return {
         "observed_count": float(observed_count),
@@ -163,6 +294,134 @@ def build_learned_round_controller_feature_dict(
         "gap_std": float(gap_std),
         "gap_span": float(gap_span),
         "gap_trend": float(gap_trend),
+        **state_features,
+    }
+
+
+def build_learned_round_controller_total_length_feature_dict(
+    *,
+    observed_proposal_logit_gaps: list[float],
+    observed_count: int,
+    proposal_length_cap: int,
+    remaining_generation_budget: int,
+    previous_round_state_label: str,
+    observed_cumulative_accept_probabilities: list[float],
+    quality_adjustment: float,
+    candidate_total_length: int,
+    candidate_cumulative_accept_probabilities: list[float],
+    candidate_expected_emitted_tokens: float,
+    candidate_verify_cost_ms: float,
+    candidate_baseline_score_ms: float,
+    stop_candidate_baseline_score_ms: float,
+) -> dict[str, float]:
+    if observed_count <= 0:
+        raise ValueError("observed_count must be > 0")
+    if len(observed_proposal_logit_gaps) != observed_count:
+        raise ValueError("Expected one observed proposal logit gap per observed step.")
+    if len(observed_cumulative_accept_probabilities) != observed_count:
+        raise ValueError("Expected one observed cumulative acceptance probability per step.")
+    if candidate_total_length < observed_count:
+        raise ValueError("candidate_total_length must be >= observed_count.")
+    if len(candidate_cumulative_accept_probabilities) != candidate_total_length:
+        raise ValueError(
+            "Expected one cumulative acceptance probability per candidate step."
+        )
+
+    sanitized_gaps = [_sanitize_gap_value(gap) for gap in observed_proposal_logit_gaps]
+    observed_marginal_accept_probabilities = _marginal_accept_probabilities_from_cumulative(
+        observed_cumulative_accept_probabilities
+    )
+    candidate_marginal_accept_probabilities = _marginal_accept_probabilities_from_cumulative(
+        candidate_cumulative_accept_probabilities
+    )
+    state_features = _state_feature_flags(previous_round_state_label)
+    (
+        last_gap,
+        mean_gap,
+        min_gap,
+        max_gap,
+        gap_std,
+        gap_span,
+        gap_trend,
+    ) = _summarize_gap_features(sanitized_gaps)
+    (
+        observed_last_cumulative_accept_probability,
+        observed_mean_cumulative_accept_probability,
+        observed_min_cumulative_accept_probability,
+        observed_cumulative_accept_probability_trend,
+    ) = _summarize_probability_series(observed_cumulative_accept_probabilities)
+    (
+        observed_last_marginal_accept_probability,
+        observed_mean_marginal_accept_probability,
+        observed_min_marginal_accept_probability,
+        _,
+    ) = _summarize_probability_series(observed_marginal_accept_probabilities)
+    (
+        candidate_last_cumulative_accept_probability,
+        candidate_mean_cumulative_accept_probability,
+        _,
+        _,
+    ) = _summarize_probability_series(candidate_cumulative_accept_probabilities)
+    (
+        candidate_last_marginal_accept_probability,
+        candidate_mean_marginal_accept_probability,
+        _,
+        _,
+    ) = _summarize_probability_series(candidate_marginal_accept_probabilities)
+
+    return {
+        "observed_count": float(observed_count),
+        "proposal_length_cap": float(proposal_length_cap),
+        "remaining_generation_budget": float(remaining_generation_budget),
+        "candidate_total_length": float(candidate_total_length),
+        "candidate_future_append_calls": float(candidate_total_length - observed_count),
+        "candidate_verify_cost_ms": float(candidate_verify_cost_ms),
+        "candidate_baseline_expected_emitted_tokens": float(candidate_expected_emitted_tokens),
+        "candidate_baseline_score_ms": float(candidate_baseline_score_ms),
+        "candidate_baseline_gain_vs_stop_ms": float(
+            candidate_baseline_score_ms - stop_candidate_baseline_score_ms
+        ),
+        "last_gap": float(last_gap),
+        "mean_gap": float(mean_gap),
+        "min_gap": float(min_gap),
+        "max_gap": float(max_gap),
+        "gap_std": float(gap_std),
+        "gap_span": float(gap_span),
+        "gap_trend": float(gap_trend),
+        "observed_last_cumulative_accept_probability": float(
+            observed_last_cumulative_accept_probability
+        ),
+        "observed_mean_cumulative_accept_probability": float(
+            observed_mean_cumulative_accept_probability
+        ),
+        "observed_min_cumulative_accept_probability": float(
+            observed_min_cumulative_accept_probability
+        ),
+        "observed_cumulative_accept_probability_trend": float(
+            observed_cumulative_accept_probability_trend
+        ),
+        "observed_last_marginal_accept_probability": float(
+            observed_last_marginal_accept_probability
+        ),
+        "observed_mean_marginal_accept_probability": float(
+            observed_mean_marginal_accept_probability
+        ),
+        "observed_min_marginal_accept_probability": float(
+            observed_min_marginal_accept_probability
+        ),
+        "observed_quality_adjustment": float(quality_adjustment),
+        "candidate_last_cumulative_accept_probability": float(
+            candidate_last_cumulative_accept_probability
+        ),
+        "candidate_mean_cumulative_accept_probability": float(
+            candidate_mean_cumulative_accept_probability
+        ),
+        "candidate_last_marginal_accept_probability": float(
+            candidate_last_marginal_accept_probability
+        ),
+        "candidate_mean_marginal_accept_probability": float(
+            candidate_mean_marginal_accept_probability
+        ),
         **state_features,
     }
 
@@ -245,6 +504,257 @@ def build_learned_round_controller_examples(
     return examples
 
 
+def build_learned_round_controller_total_length_examples(
+    *,
+    results: list[GenerationResult],
+    decode_config: DecodeConfig,
+    eos_token_id: int | None,
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+) -> list[LearnedRoundControllerTotalLengthExample]:
+    examples: list[LearnedRoundControllerTotalLengthExample] = []
+    for result_index, result in enumerate(results):
+        emitted_before_round = 0
+        for trace in result.round_traces:
+            remaining_generation_budget = decode_config.max_new_tokens - emitted_before_round
+            if trace.round_mode != "speculative":
+                emitted_before_round += _round_emitted_token_count(trace)
+                continue
+
+            proposal_length_cap = min(decode_config.gamma, remaining_generation_budget)
+            proposed_count_full = len(trace.draft_token_ids)
+            if proposed_count_full < 2:
+                emitted_before_round += _round_emitted_token_count(trace)
+                continue
+            if eos_token_id is not None and any(
+                int(token_id) == int(eos_token_id) for token_id in trace.draft_token_ids
+            ):
+                emitted_before_round += _round_emitted_token_count(trace)
+                continue
+
+            accepted_count_full = len(trace.accepted_token_ids)
+            previous_round_state_label = trace.proposal_round_state or "start"
+            for observed_count in range(1, proposed_count_full):
+                prefix_gaps = trace.draft_token_logit_gaps[:observed_count]
+                if any(gap is None for gap in prefix_gaps):
+                    continue
+                observed_proposal_logit_gaps = [
+                    _sanitize_gap_value(float(gap))
+                    for gap in prefix_gaps
+                    if gap is not None
+                ]
+                observed_cumulative_accept_probabilities = (
+                    _estimate_observed_cumulative_accept_probabilities(
+                        observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                        acceptance_calibration_model=acceptance_calibration_model,
+                        draft_layer_variant_label=draft_layer_variant_label,
+                        previous_round_state_label=previous_round_state_label,
+                    )
+                )
+                quality_adjustment = _resolve_round_level_quality_adjustment(
+                    observed_cumulative_accept_probabilities=(
+                        observed_cumulative_accept_probabilities
+                    ),
+                    acceptance_calibration_model=acceptance_calibration_model,
+                    decode_config=decode_config,
+                    draft_layer_variant_label=draft_layer_variant_label,
+                    previous_round_state_label=previous_round_state_label,
+                )
+                candidate_infos, _ = build_learned_round_controller_total_length_candidate_infos(
+                    observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                    observed_cumulative_accept_probabilities=(
+                        observed_cumulative_accept_probabilities
+                    ),
+                    proposal_length_cap=proposal_length_cap,
+                    remaining_generation_budget=remaining_generation_budget,
+                    previous_round_state_label=previous_round_state_label,
+                    quality_adjustment=quality_adjustment,
+                    acceptance_calibration_model=acceptance_calibration_model,
+                    draft_layer_variant_label=draft_layer_variant_label,
+                    decode_config=decode_config,
+                )
+                if not candidate_infos:
+                    continue
+
+                candidate_realized_utilities = {
+                    info.total_length: _realized_round_candidate_utility_ms(
+                        candidate_total_length=info.total_length,
+                        accepted_count_full=accepted_count_full,
+                        remaining_generation_budget=remaining_generation_budget,
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
+                best_total_length_label = max(
+                    candidate_realized_utilities,
+                    key=lambda total_length: (
+                        candidate_realized_utilities[total_length],
+                        -total_length,
+                    ),
+                )
+                observed_marginal_accept_probabilities = (
+                    _marginal_accept_probabilities_from_cumulative(
+                        observed_cumulative_accept_probabilities
+                    )
+                )
+                stop_candidate_baseline_score_ms = next(
+                    candidate_info.baseline_score_ms
+                    for candidate_info in candidate_infos
+                    if candidate_info.total_length == observed_count
+                )
+                decision_id = f"{result_index}:{trace.round_index}:{observed_count}"
+                for candidate_info in candidate_infos:
+                    candidate_total_length = candidate_info.total_length
+                    examples.append(
+                        LearnedRoundControllerTotalLengthExample(
+                            decision_id=decision_id,
+                            observed_count=observed_count,
+                            proposal_length_cap=proposal_length_cap,
+                            remaining_generation_budget=remaining_generation_budget,
+                            previous_round_state_label=previous_round_state_label,
+                            prefix_logit_gaps=observed_proposal_logit_gaps,
+                            observed_cumulative_accept_probabilities=(
+                                observed_cumulative_accept_probabilities
+                            ),
+                            observed_marginal_accept_probabilities=(
+                                observed_marginal_accept_probabilities
+                            ),
+                            quality_adjustment=quality_adjustment,
+                            candidate_total_length=candidate_total_length,
+                            candidate_realized_utility_ms=(
+                                candidate_realized_utilities[candidate_total_length]
+                            ),
+                            candidate_baseline_score_ms=candidate_info.baseline_score_ms,
+                            candidate_baseline_gain_vs_stop_ms=(
+                                candidate_info.baseline_score_ms
+                                - stop_candidate_baseline_score_ms
+                            ),
+                            candidate_verify_cost_ms=candidate_info.verify_cost_ms,
+                            candidate_expected_emitted_tokens=(
+                                candidate_info.expected_emitted_tokens
+                            ),
+                            best_total_length_label=best_total_length_label,
+                            candidate_is_best_label=(
+                                candidate_total_length == best_total_length_label
+                            ),
+                            accepted_count_full=accepted_count_full,
+                            proposed_count_full=proposed_count_full,
+                            features=build_learned_round_controller_total_length_feature_dict(
+                                observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                                observed_count=observed_count,
+                                proposal_length_cap=proposal_length_cap,
+                                remaining_generation_budget=remaining_generation_budget,
+                                previous_round_state_label=previous_round_state_label,
+                                observed_cumulative_accept_probabilities=(
+                                    observed_cumulative_accept_probabilities
+                                ),
+                                quality_adjustment=quality_adjustment,
+                                candidate_total_length=candidate_total_length,
+                                candidate_cumulative_accept_probabilities=(
+                                    candidate_info.cumulative_accept_probabilities
+                                ),
+                                candidate_expected_emitted_tokens=(
+                                    candidate_info.expected_emitted_tokens
+                                ),
+                                candidate_verify_cost_ms=candidate_info.verify_cost_ms,
+                                candidate_baseline_score_ms=(
+                                    candidate_info.baseline_score_ms
+                                ),
+                                stop_candidate_baseline_score_ms=(
+                                    stop_candidate_baseline_score_ms
+                                ),
+                            ),
+                        )
+                    )
+            emitted_before_round += _round_emitted_token_count(trace)
+    return examples
+
+
+def build_learned_round_controller_total_length_candidate_infos(
+    *,
+    observed_proposal_logit_gaps: Sequence[float],
+    observed_cumulative_accept_probabilities: Sequence[float],
+    proposal_length_cap: int,
+    remaining_generation_budget: int,
+    previous_round_state_label: str,
+    quality_adjustment: float,
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+    decode_config: DecodeConfig,
+) -> tuple[list[LearnedRoundControllerCandidateInfo], str | None]:
+    observed_count = len(observed_cumulative_accept_probabilities)
+    if observed_count <= 0:
+        return [], None
+
+    acceptance_context_key: str | None = None
+    candidate_infos: list[LearnedRoundControllerCandidateInfo] = []
+    for total_length in range(observed_count, proposal_length_cap + 1):
+        cumulative_accept_probabilities = list(observed_cumulative_accept_probabilities)
+        for future_step_index in range(observed_count + 1, total_length + 1):
+            if future_step_index == observed_count + 1 and observed_proposal_logit_gaps:
+                future_accept_probability, future_context_key = (
+                    _estimate_round_level_future_accept_probability_from_observed_gap(
+                        previous_round_state_label=previous_round_state_label,
+                        observed_step_index=observed_count,
+                        observed_gap=float(observed_proposal_logit_gaps[-1]),
+                        future_step_index=future_step_index,
+                        quality_adjustment=quality_adjustment,
+                        previous_cumulative_accept_probability=(
+                            cumulative_accept_probabilities[-1]
+                            if cumulative_accept_probabilities
+                            else None
+                        ),
+                        acceptance_calibration_model=acceptance_calibration_model,
+                        draft_layer_variant_label=draft_layer_variant_label,
+                    )
+                )
+            else:
+                future_accept_probability, future_context_key = (
+                    _estimate_round_level_future_accept_probability(
+                        previous_round_state_label=previous_round_state_label,
+                        step_index=future_step_index,
+                        quality_adjustment=quality_adjustment,
+                        previous_cumulative_accept_probability=(
+                            cumulative_accept_probabilities[-1]
+                            if cumulative_accept_probabilities
+                            else None
+                        ),
+                        acceptance_calibration_model=acceptance_calibration_model,
+                        draft_layer_variant_label=draft_layer_variant_label,
+                    )
+                )
+            cumulative_accept_probabilities.append(future_accept_probability)
+            if acceptance_context_key is None:
+                acceptance_context_key = future_context_key
+
+        expected_emitted_tokens = _expected_round_emitted_tokens(
+            cumulative_accept_probabilities=cumulative_accept_probabilities,
+            total_length=total_length,
+            remaining_generation_budget=remaining_generation_budget,
+        )
+        verify_cost_ms = _resolve_verify_cost_ms_for_candidate(
+            candidate_total_length=total_length,
+            decode_config=decode_config,
+        )
+        baseline_score_ms = _score_round_level_candidate(
+            cumulative_accept_probabilities=cumulative_accept_probabilities,
+            total_length=total_length,
+            observed_count=observed_count,
+            remaining_generation_budget=remaining_generation_budget,
+            decode_config=decode_config,
+        )
+        candidate_infos.append(
+            LearnedRoundControllerCandidateInfo(
+                total_length=total_length,
+                cumulative_accept_probabilities=cumulative_accept_probabilities,
+                expected_emitted_tokens=expected_emitted_tokens,
+                verify_cost_ms=verify_cost_ms,
+                baseline_score_ms=baseline_score_ms,
+            )
+        )
+    return candidate_infos, acceptance_context_key
+
+
 def fit_learned_round_controller(
     *,
     examples: list[LearnedRoundControllerExample],
@@ -283,7 +793,10 @@ def fit_learned_round_controller(
 
     validation_count = 0
     if len(examples) >= 4 and validation_fraction > 0.0:
-        validation_count = max(1, min(len(examples) - 1, int(len(examples) * validation_fraction)))
+        validation_count = max(
+            1,
+            min(len(examples) - 1, int(len(examples) * validation_fraction)),
+        )
     train_count = len(examples) - validation_count
     train_rows = feature_rows[:train_count]
     train_labels = labels[:train_count]
@@ -350,6 +863,7 @@ def fit_learned_round_controller(
         utility_deltas=val_utility_deltas or utility_deltas[:train_count],
     )
     training_summary = {
+        "objective_type": "binary_continue",
         "example_count": len(examples),
         "train_example_count": train_count,
         "validation_example_count": validation_count,
@@ -408,7 +922,225 @@ def fit_learned_round_controller(
         feature_names=feature_names,
         feature_means=feature_means,
         feature_stds=feature_stds,
+        prediction_mode="binary_continue_probability",
         threshold=threshold,
+        target_mean=None,
+        target_std=None,
+        training_summary=training_summary,
+        weights=_serialize_model_weights(
+            model=model,
+            model_type=model_type,
+        ),
+    )
+
+
+def fit_learned_round_controller_total_length(
+    *,
+    examples: list[LearnedRoundControllerTotalLengthExample],
+    model_type: LearnedRoundControllerModelType,
+    hidden_dim: int = 8,
+    seed: int = 7,
+    epochs: int = 200,
+    learning_rate: float = 0.05,
+    validation_fraction: float = 0.25,
+) -> LearnedRoundControllerArtifact:
+    if not examples:
+        raise ValueError("Expected at least one learned total-length controller example.")
+    if model_type not in {"linear", "mlp"}:
+        raise ValueError(f"Unsupported learned round controller model type: {model_type}")
+    if hidden_dim <= 0:
+        raise ValueError("hidden_dim must be > 0")
+    if epochs <= 0:
+        raise ValueError("epochs must be > 0")
+    if learning_rate <= 0.0:
+        raise ValueError("learning_rate must be > 0")
+    if not (0.0 <= validation_fraction < 1.0):
+        raise ValueError("validation_fraction must lie in [0.0, 1.0).")
+
+    feature_names = list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES)
+    grouped_examples = _group_total_length_examples_by_decision(examples)
+    decision_ids = list(grouped_examples)
+    random.Random(seed).shuffle(decision_ids)
+
+    validation_decision_count = 0
+    if len(decision_ids) >= 4 and validation_fraction > 0.0:
+        validation_decision_count = max(
+            1,
+            min(len(decision_ids) - 1, int(len(decision_ids) * validation_fraction)),
+        )
+    train_decision_ids = decision_ids[: len(decision_ids) - validation_decision_count]
+    val_decision_ids = decision_ids[len(decision_ids) - validation_decision_count :]
+
+    train_examples = [
+        example
+        for decision_id in train_decision_ids
+        for example in grouped_examples[decision_id]
+    ]
+    val_examples = [
+        example
+        for decision_id in val_decision_ids
+        for example in grouped_examples[decision_id]
+    ]
+    train_rows = [
+        [float(example.features[name]) for name in feature_names] for example in train_examples
+    ]
+    val_rows = [
+        [float(example.features[name]) for name in feature_names] for example in val_examples
+    ]
+    train_targets = [
+        float(example.candidate_realized_utility_ms) for example in train_examples
+    ]
+    val_targets = [float(example.candidate_realized_utility_ms) for example in val_examples]
+
+    feature_means, feature_stds = _compute_feature_normalization(train_rows)
+    train_tensor = _standardize_feature_rows(train_rows, feature_means, feature_stds)
+    val_tensor = _standardize_feature_rows(val_rows, feature_means, feature_stds)
+    target_mean, target_std = _compute_target_normalization(train_targets)
+    train_target_tensor = _standardize_target_values(
+        train_targets,
+        target_mean=target_mean,
+        target_std=target_std,
+    )
+    val_target_tensor = (
+        _standardize_target_values(
+            val_targets,
+            target_mean=target_mean,
+            target_std=target_std,
+        )
+        if val_targets
+        else None
+    )
+
+    torch.manual_seed(seed)
+    model = _build_training_model(
+        model_type=model_type,
+        input_dim=len(feature_names),
+        hidden_dim=hidden_dim,
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    loss_fn = nn.MSELoss()
+
+    best_state_dict = {
+        key: value.detach().clone() for key, value in model.state_dict().items()
+    }
+    best_validation_loss = float("inf")
+    final_train_loss = 0.0
+    final_validation_loss: float | None = None
+    for _ in range(epochs):
+        model.train()
+        optimizer.zero_grad()
+        predictions = model(train_tensor)
+        loss = loss_fn(predictions, train_target_tensor)
+        loss.backward()
+        optimizer.step()
+        final_train_loss = float(loss.item())
+
+        if val_target_tensor is None:
+            continue
+        model.eval()
+        with torch.no_grad():
+            validation_predictions = model(val_tensor)
+            validation_loss = float(
+                loss_fn(validation_predictions, val_target_tensor).item()
+            )
+        final_validation_loss = validation_loss
+        if validation_loss < best_validation_loss:
+            best_validation_loss = validation_loss
+            best_state_dict = {
+                key: value.detach().clone() for key, value in model.state_dict().items()
+            }
+
+    model.load_state_dict(best_state_dict)
+    model.eval()
+
+    train_predictions = _predict_regression_values(
+        model,
+        train_tensor,
+        target_mean=target_mean,
+        target_std=target_std,
+    )
+    validation_predictions = _predict_regression_values(
+        model,
+        val_tensor,
+        target_mean=target_mean,
+        target_std=target_std,
+    )
+    train_metrics = _evaluate_total_length_selection_metrics(
+        examples=train_examples,
+        predicted_utilities=train_predictions,
+    )
+    validation_metrics = _evaluate_total_length_selection_metrics(
+        examples=val_examples,
+        predicted_utilities=validation_predictions,
+    )
+
+    training_summary = {
+        "objective_type": "total_length_utility",
+        "example_count": len(examples),
+        "decision_count": len(grouped_examples),
+        "train_example_count": len(train_examples),
+        "validation_example_count": len(val_examples),
+        "train_decision_count": len(train_decision_ids),
+        "validation_decision_count": len(val_decision_ids),
+        "candidate_count_histogram": dict(
+            sorted(
+                Counter(len(group) for group in grouped_examples.values()).items(),
+                key=lambda item: item[0],
+            )
+        ),
+        "epochs": epochs,
+        "learning_rate": learning_rate,
+        "hidden_dim": hidden_dim if model_type == "mlp" else None,
+        "target_mean": round(target_mean, 6),
+        "target_std": round(target_std, 6),
+        "final_train_loss": round(final_train_loss, 6),
+        "final_validation_loss": (
+            None if final_validation_loss is None else round(final_validation_loss, 6)
+        ),
+        "train_selection_accuracy": round(train_metrics.selection_accuracy, 6),
+        "validation_selection_accuracy": (
+            None
+            if validation_metrics.decision_count == 0
+            else round(validation_metrics.selection_accuracy, 6)
+        ),
+        "train_policy_gain_ms": round(train_metrics.mean_policy_gain_ms, 6),
+        "validation_policy_gain_ms": (
+            None
+            if validation_metrics.decision_count == 0
+            else round(validation_metrics.mean_policy_gain_ms, 6)
+        ),
+        "train_oracle_policy_gain_ms": round(
+            train_metrics.mean_oracle_policy_gain_ms,
+            6,
+        ),
+        "validation_oracle_policy_gain_ms": (
+            None
+            if validation_metrics.decision_count == 0
+            else round(validation_metrics.mean_oracle_policy_gain_ms, 6)
+        ),
+        "train_regret_ms": round(train_metrics.mean_regret_ms, 6),
+        "validation_regret_ms": (
+            None
+            if validation_metrics.decision_count == 0
+            else round(validation_metrics.mean_regret_ms, 6)
+        ),
+        "train_selected_utility_ms": round(train_metrics.mean_selected_utility_ms, 6),
+        "validation_selected_utility_ms": (
+            None
+            if validation_metrics.decision_count == 0
+            else round(validation_metrics.mean_selected_utility_ms, 6)
+        ),
+    }
+    return LearnedRoundControllerArtifact(
+        artifact_type=LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
+        model_type=model_type,
+        feature_names=feature_names,
+        feature_means=feature_means,
+        feature_stds=feature_stds,
+        prediction_mode="candidate_utility_ms",
+        threshold=None,
+        target_mean=target_mean,
+        target_std=target_std,
         training_summary=training_summary,
         weights=_serialize_model_weights(
             model=model,
@@ -427,6 +1159,7 @@ def build_learned_round_controller_dataset_payload(
     return {
         "artifact_type": LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
         "analysis_style": "learned_round_controller_training_examples",
+        "objective_type": "binary_continue",
         "model_type": model_type,
         "feature_names": list(LEARNED_ROUND_CONTROLLER_FEATURE_NAMES),
         "summary": {
@@ -436,7 +1169,9 @@ def build_learned_round_controller_dataset_payload(
                 round(positive_count / len(examples), 6) if examples else None
             ),
             "utility_delta_ms_mean": (
-                round(sum(utility_deltas) / len(utility_deltas), 6) if utility_deltas else None
+                round(sum(utility_deltas) / len(utility_deltas), 6)
+                if utility_deltas
+                else None
             ),
             "utility_delta_ms_min": min(utility_deltas, default=None),
             "utility_delta_ms_max": max(utility_deltas, default=None),
@@ -467,6 +1202,185 @@ def build_learned_round_controller_dataset_payload(
             for example in examples
         ],
     }
+
+
+def build_learned_round_controller_total_length_dataset_payload(
+    *,
+    examples: list[LearnedRoundControllerTotalLengthExample],
+    model_type: LearnedRoundControllerModelType,
+) -> dict[str, Any]:
+    grouped_examples = _group_total_length_examples_by_decision(examples)
+    return {
+        "artifact_type": LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
+        "analysis_style": "learned_round_controller_total_length_training_examples",
+        "objective_type": "total_length_utility",
+        "model_type": model_type,
+        "feature_names": list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES),
+        "summary": {
+            "example_count": len(examples),
+            "decision_count": len(grouped_examples),
+            "candidate_count_histogram": dict(
+                sorted(
+                    Counter(len(group) for group in grouped_examples.values()).items(),
+                    key=lambda item: item[0],
+                )
+            ),
+            "best_total_length_histogram": dict(
+                sorted(
+                    Counter(
+                        next(iter(group)).best_total_length_label
+                        for group in grouped_examples.values()
+                    ).items(),
+                    key=lambda item: item[0],
+                )
+            ),
+            "candidate_realized_utility_ms_mean": (
+                round(
+                    sum(example.candidate_realized_utility_ms for example in examples)
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_baseline_score_ms_mean": (
+                round(
+                    sum(example.candidate_baseline_score_ms for example in examples)
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+        },
+        "examples": [
+            {
+                "decision_id": example.decision_id,
+                "observed_count": example.observed_count,
+                "proposal_length_cap": example.proposal_length_cap,
+                "remaining_generation_budget": example.remaining_generation_budget,
+                "previous_round_state_label": example.previous_round_state_label,
+                "prefix_logit_gaps": example.prefix_logit_gaps,
+                "observed_cumulative_accept_probabilities": (
+                    example.observed_cumulative_accept_probabilities
+                ),
+                "observed_marginal_accept_probabilities": (
+                    example.observed_marginal_accept_probabilities
+                ),
+                "quality_adjustment": round(example.quality_adjustment, 6),
+                "candidate_total_length": example.candidate_total_length,
+                "candidate_realized_utility_ms": round(
+                    example.candidate_realized_utility_ms,
+                    6,
+                ),
+                "candidate_baseline_score_ms": round(
+                    example.candidate_baseline_score_ms,
+                    6,
+                ),
+                "candidate_baseline_gain_vs_stop_ms": round(
+                    example.candidate_baseline_gain_vs_stop_ms,
+                    6,
+                ),
+                "candidate_verify_cost_ms": round(
+                    example.candidate_verify_cost_ms,
+                    6,
+                ),
+                "candidate_expected_emitted_tokens": round(
+                    example.candidate_expected_emitted_tokens,
+                    6,
+                ),
+                "best_total_length_label": example.best_total_length_label,
+                "candidate_is_best_label": example.candidate_is_best_label,
+                "accepted_count_full": example.accepted_count_full,
+                "proposed_count_full": example.proposed_count_full,
+                "features": {
+                    key: round(value, 6) for key, value in example.features.items()
+                },
+            }
+            for example in examples
+        ],
+    }
+
+
+def _group_total_length_examples_by_decision(
+    examples: list[LearnedRoundControllerTotalLengthExample],
+) -> dict[str, list[LearnedRoundControllerTotalLengthExample]]:
+    grouped: dict[str, list[LearnedRoundControllerTotalLengthExample]] = defaultdict(list)
+    for example in examples:
+        grouped[example.decision_id].append(example)
+    return grouped
+
+
+def _evaluate_total_length_selection_metrics(
+    *,
+    examples: list[LearnedRoundControllerTotalLengthExample],
+    predicted_utilities: list[float],
+) -> _GroupedSelectionMetrics:
+    if not examples:
+        return _GroupedSelectionMetrics(
+            decision_count=0,
+            selection_accuracy=0.0,
+            mean_policy_gain_ms=0.0,
+            mean_oracle_policy_gain_ms=0.0,
+            mean_regret_ms=0.0,
+            mean_selected_utility_ms=0.0,
+        )
+
+    grouped_predictions: dict[str, list[tuple[LearnedRoundControllerTotalLengthExample, float]]] = (
+        defaultdict(list)
+    )
+    for example, predicted_utility in zip(
+        examples,
+        predicted_utilities,
+        strict=False,
+    ):
+        grouped_predictions[example.decision_id].append((example, predicted_utility))
+
+    correct_count = 0
+    policy_gains_ms: list[float] = []
+    oracle_policy_gains_ms: list[float] = []
+    regrets_ms: list[float] = []
+    selected_utilities_ms: list[float] = []
+
+    for group in grouped_predictions.values():
+        selected_example, _ = max(
+            group,
+            key=lambda item: (item[1], -item[0].candidate_total_length),
+        )
+        oracle_example, _ = max(
+            group,
+            key=lambda item: (
+                item[0].candidate_realized_utility_ms,
+                -item[0].candidate_total_length,
+            ),
+        )
+        stop_example = next(
+            item[0]
+            for item in group
+            if item[0].candidate_total_length == item[0].observed_count
+        )
+        if selected_example.candidate_total_length == oracle_example.candidate_total_length:
+            correct_count += 1
+        selected_utility_ms = float(selected_example.candidate_realized_utility_ms)
+        oracle_utility_ms = float(oracle_example.candidate_realized_utility_ms)
+        stop_utility_ms = float(stop_example.candidate_realized_utility_ms)
+        selected_utilities_ms.append(selected_utility_ms)
+        policy_gains_ms.append(selected_utility_ms - stop_utility_ms)
+        oracle_policy_gains_ms.append(oracle_utility_ms - stop_utility_ms)
+        regrets_ms.append(oracle_utility_ms - selected_utility_ms)
+
+    decision_count = len(grouped_predictions)
+    return _GroupedSelectionMetrics(
+        decision_count=decision_count,
+        selection_accuracy=correct_count / decision_count,
+        mean_policy_gain_ms=_mean_or_default(policy_gains_ms, default=0.0),
+        mean_oracle_policy_gain_ms=_mean_or_default(
+            oracle_policy_gains_ms,
+            default=0.0,
+        ),
+        mean_regret_ms=_mean_or_default(regrets_ms, default=0.0),
+        mean_selected_utility_ms=_mean_or_default(selected_utilities_ms, default=0.0),
+    )
 
 
 def _state_feature_flags(previous_round_state_label: str) -> dict[str, float]:
@@ -503,6 +1417,287 @@ def _round_emitted_token_count(trace: RoundTrace) -> int:
         len(trace.accepted_token_ids)
         + (1 if trace.correction_token_id is not None else 0)
         + (1 if trace.extra_token_id is not None else 0)
+    )
+
+
+def _estimate_observed_cumulative_accept_probabilities(
+    *,
+    observed_proposal_logit_gaps: Sequence[float],
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+    previous_round_state_label: str,
+) -> list[float]:
+    observed_probabilities: list[float] = []
+    for step_index, proposal_logit_gap in enumerate(observed_proposal_logit_gaps, start=1):
+        estimated_accept_probability = acceptance_calibration_model.estimate_accept_probability(
+            gap=float(proposal_logit_gap),
+            layer_variant_label=draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+            step_index=step_index,
+        )
+        observed_probabilities.append(
+            _clamp_cumulative_accept_probability(
+                probability=estimated_accept_probability,
+                previous_cumulative_accept_probability=(
+                    observed_probabilities[-1] if observed_probabilities else None
+                ),
+            )
+        )
+    return observed_probabilities
+
+
+def _resolve_round_level_quality_adjustment(
+    *,
+    observed_cumulative_accept_probabilities: Sequence[float],
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    decode_config: DecodeConfig,
+    draft_layer_variant_label: str,
+    previous_round_state_label: str,
+) -> float:
+    quality_weight = decode_config.proposal_cost_model_observed_quality_weight
+    if quality_weight <= 0.0:
+        return 0.0
+    if not observed_cumulative_accept_probabilities:
+        return 0.0
+
+    weighted_residual_total = 0.0
+    total_weight = 0.0
+    for step_index, observed_accept_probability in enumerate(
+        observed_cumulative_accept_probabilities,
+        start=1,
+    ):
+        prior_accept_probability = acceptance_calibration_model.prior_accept_probability(
+            layer_variant_label=draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+            step_index=step_index,
+        )
+        step_weight = float(step_index)
+        weighted_residual_total += step_weight * (
+            _probability_to_logit(observed_accept_probability)
+            - _probability_to_logit(prior_accept_probability)
+        )
+        total_weight += step_weight
+    if total_weight <= 0.0:
+        return 0.0
+    return float(quality_weight) * (weighted_residual_total / total_weight)
+
+
+def _estimate_round_level_future_accept_probability(
+    *,
+    previous_round_state_label: str,
+    step_index: int,
+    quality_adjustment: float,
+    previous_cumulative_accept_probability: float | None,
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+) -> tuple[float, str | None]:
+    future_prior = acceptance_calibration_model.prior_accept_probability(
+        layer_variant_label=draft_layer_variant_label,
+        previous_round_state_label=previous_round_state_label,
+        step_index=step_index,
+    )
+    adjusted_future_prior = _shift_probability_by_logit(
+        probability=future_prior,
+        logit_shift=quality_adjustment,
+    )
+    adjusted_future_prior = _clamp_cumulative_accept_probability(
+        probability=adjusted_future_prior,
+        previous_cumulative_accept_probability=previous_cumulative_accept_probability,
+    )
+    return adjusted_future_prior, None
+
+
+def _estimate_round_level_future_accept_probability_from_observed_gap(
+    *,
+    previous_round_state_label: str,
+    observed_step_index: int,
+    observed_gap: float,
+    future_step_index: int,
+    quality_adjustment: float,
+    previous_cumulative_accept_probability: float | None,
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+) -> tuple[float, str | None]:
+    adjusted_future_prior, _ = _estimate_round_level_future_accept_probability(
+        previous_round_state_label=previous_round_state_label,
+        step_index=future_step_index,
+        quality_adjustment=quality_adjustment,
+        previous_cumulative_accept_probability=previous_cumulative_accept_probability,
+        acceptance_calibration_model=acceptance_calibration_model,
+        draft_layer_variant_label=draft_layer_variant_label,
+    )
+    direct_next_step_probability = (
+        acceptance_calibration_model.estimate_next_step_accept_probability_from_observed_gap(
+            gap=observed_gap,
+            layer_variant_label=draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+            observed_step_index=observed_step_index,
+            fallback_prior_probability=adjusted_future_prior,
+        )
+    )
+    return (
+        _clamp_cumulative_accept_probability(
+            probability=min(1.0, max(0.0, direct_next_step_probability)),
+            previous_cumulative_accept_probability=previous_cumulative_accept_probability,
+        ),
+        None,
+    )
+
+
+def _expected_round_emitted_tokens(
+    *,
+    cumulative_accept_probabilities: Sequence[float],
+    total_length: int,
+    remaining_generation_budget: int,
+) -> float:
+    if total_length <= 0:
+        return 0.0
+    if len(cumulative_accept_probabilities) != total_length:
+        raise ValueError("Expected one cumulative acceptance probability per position.")
+
+    previous_cumulative_accept_probability = 1.0
+    expected_emitted_tokens = 0.0
+    for step_index, cumulative_accept_probability in enumerate(
+        cumulative_accept_probabilities,
+        start=1,
+    ):
+        rejection_probability = (
+            previous_cumulative_accept_probability - cumulative_accept_probability
+        )
+        expected_emitted_tokens += rejection_probability * step_index
+        previous_cumulative_accept_probability = cumulative_accept_probability
+    extra_bonus = 1 if total_length < remaining_generation_budget else 0
+    expected_emitted_tokens += previous_cumulative_accept_probability * (
+        total_length + extra_bonus
+    )
+    return expected_emitted_tokens
+
+
+def _score_round_level_candidate(
+    *,
+    cumulative_accept_probabilities: Sequence[float],
+    total_length: int,
+    observed_count: int,
+    remaining_generation_budget: int,
+    decode_config: DecodeConfig,
+) -> float:
+    draft_append_ms = decode_config.proposal_cost_model_draft_append_ms
+    future_token_value_ms = decode_config.proposal_cost_model_future_token_value_ms
+    if draft_append_ms is None or future_token_value_ms is None:
+        raise RuntimeError(
+            "Round-level cost-model controller is missing draft or token-value inputs."
+        )
+    expected_emitted_tokens = _expected_round_emitted_tokens(
+        cumulative_accept_probabilities=cumulative_accept_probabilities,
+        total_length=total_length,
+        remaining_generation_budget=remaining_generation_budget,
+    )
+    future_draft_append_calls = max(0, total_length - observed_count)
+    expected_round_cost_ms = (
+        _resolve_verify_cost_ms_for_candidate(
+            candidate_total_length=total_length,
+            decode_config=decode_config,
+        )
+        + future_draft_append_calls * float(draft_append_ms)
+    )
+    return (expected_emitted_tokens * float(future_token_value_ms)) - expected_round_cost_ms
+
+
+def _clamp_cumulative_accept_probability(
+    *,
+    probability: float,
+    previous_cumulative_accept_probability: float | None,
+) -> float:
+    clamped_probability = min(1.0, max(0.0, float(probability)))
+    if previous_cumulative_accept_probability is None:
+        return clamped_probability
+    return min(clamped_probability, float(previous_cumulative_accept_probability))
+
+
+def _shift_probability_by_logit(
+    *,
+    probability: float,
+    logit_shift: float,
+) -> float:
+    if logit_shift == 0.0:
+        return min(1.0, max(0.0, float(probability)))
+    shifted_logit = _probability_to_logit(probability) + float(logit_shift)
+    return 1.0 / (1.0 + math.exp(-shifted_logit))
+
+
+def _probability_to_logit(probability: float) -> float:
+    epsilon = 1e-6
+    clamped_probability = min(1.0 - epsilon, max(epsilon, float(probability)))
+    return math.log(clamped_probability / (1.0 - clamped_probability))
+
+
+def _marginal_accept_probabilities_from_cumulative(
+    cumulative_accept_probabilities: Sequence[float],
+) -> list[float]:
+    marginal_probabilities: list[float] = []
+    previous_cumulative = 1.0
+    for cumulative_probability in cumulative_accept_probabilities:
+        cumulative_probability = min(1.0, max(0.0, float(cumulative_probability)))
+        if previous_cumulative <= 1e-12:
+            marginal_probabilities.append(0.0)
+        else:
+            marginal_probabilities.append(
+                min(1.0, max(0.0, cumulative_probability / previous_cumulative))
+            )
+        previous_cumulative = cumulative_probability
+    return marginal_probabilities
+
+
+def _summarize_gap_features(
+    sanitized_gaps: Sequence[float],
+) -> tuple[float, float, float, float, float, float, float]:
+    last_gap = float(sanitized_gaps[-1])
+    mean_gap = sum(sanitized_gaps) / len(sanitized_gaps)
+    min_gap = min(sanitized_gaps)
+    max_gap = max(sanitized_gaps)
+    gap_variance = sum((gap - mean_gap) ** 2 for gap in sanitized_gaps) / len(
+        sanitized_gaps
+    )
+    gap_std = math.sqrt(gap_variance)
+    gap_span = max_gap - min_gap
+    gap_trend = last_gap - float(sanitized_gaps[0])
+    return (
+        float(last_gap),
+        float(mean_gap),
+        float(min_gap),
+        float(max_gap),
+        float(gap_std),
+        float(gap_span),
+        float(gap_trend),
+    )
+
+
+def _summarize_probability_series(
+    probabilities: Sequence[float],
+) -> tuple[float, float, float, float]:
+    if not probabilities:
+        return 0.0, 0.0, 0.0, 0.0
+    sanitized = [min(1.0, max(0.0, float(value))) for value in probabilities]
+    return (
+        float(sanitized[-1]),
+        float(sum(sanitized) / len(sanitized)),
+        float(min(sanitized)),
+        float(sanitized[-1] - sanitized[0]),
+    )
+
+
+def _realized_round_candidate_utility_ms(
+    *,
+    candidate_total_length: int,
+    accepted_count_full: int,
+    remaining_generation_budget: int,
+    decode_config: DecodeConfig,
+) -> float:
+    return _realized_one_step_utility_ms(
+        candidate_total_length=candidate_total_length,
+        accepted_count_full=accepted_count_full,
+        remaining_generation_budget=remaining_generation_budget,
+        decode_config=decode_config,
     )
 
 
@@ -579,6 +1774,13 @@ def _compute_feature_normalization(
     return means, stds
 
 
+def _compute_target_normalization(targets: list[float]) -> tuple[float, float]:
+    mean = sum(targets) / len(targets)
+    variance = sum((value - mean) ** 2 for value in targets) / len(targets)
+    std = math.sqrt(variance)
+    return float(mean), (1.0 if std <= 1e-8 else float(std))
+
+
 def _standardize_feature_rows(
     feature_rows: list[list[float]],
     means: list[float],
@@ -596,6 +1798,18 @@ def _standardize_feature_rows(
             for index, value in enumerate(row)
         ]
         for row in feature_rows
+    ]
+    return torch.tensor(standardized, dtype=torch.float32)
+
+
+def _standardize_target_values(
+    values: list[float],
+    *,
+    target_mean: float,
+    target_std: float,
+) -> torch.Tensor:
+    standardized = [
+        [(float(value) - float(target_mean)) / float(target_std)] for value in values
     ]
     return torch.tensor(standardized, dtype=torch.float32)
 
@@ -648,6 +1862,22 @@ def _predict_probabilities(model: nn.Module, features: torch.Tensor) -> list[flo
         logits = model(features).squeeze(-1)
         probabilities = torch.sigmoid(logits)
     return [float(value.item()) for value in probabilities]
+
+
+def _predict_regression_values(
+    model: nn.Module,
+    features: torch.Tensor,
+    *,
+    target_mean: float,
+    target_std: float,
+) -> list[float]:
+    if features.shape[0] == 0:
+        return []
+    with torch.no_grad():
+        outputs = model(features).squeeze(-1)
+    return [
+        float(value.item()) * float(target_std) + float(target_mean) for value in outputs
+    ]
 
 
 def _select_probability_threshold(

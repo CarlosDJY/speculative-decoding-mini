@@ -16,6 +16,7 @@ ProposalRoundSelectionMode = Literal[
     "best_total_score",
     "greedy_marginal",
     "learned_binary",
+    "learned_total_length",
 ]
 
 
@@ -102,10 +103,11 @@ class DecodeConfig:
             "best_total_score",
             "greedy_marginal",
             "learned_binary",
+            "learned_total_length",
         }:
             raise ValueError(
                 "proposal_cost_model_round_selection_mode must be one of: "
-                "best_total_score, greedy_marginal, learned_binary"
+                "best_total_score, greedy_marginal, learned_binary, learned_total_length"
             )
         if (
             self.proposal_cost_model_controller
@@ -197,12 +199,13 @@ class DecodeConfig:
         if (
             self.proposal_cost_model_controller
             and self.proposal_cost_model_mode == "round"
-            and self.proposal_cost_model_round_selection_mode == "learned_binary"
+            and self.proposal_cost_model_round_selection_mode
+            in {"learned_binary", "learned_total_length"}
             and self.proposal_cost_model_learned_controller_path is None
         ):
             raise ValueError(
                 "proposal_cost_model_learned_controller_path must be provided when "
-                "proposal_cost_model_round_selection_mode='learned_binary'."
+                "proposal_cost_model_round_selection_mode is a learned mode."
             )
         if self.proposal_cost_model_after_full_accept_logit_gap_threshold is not None and (
             self.proposal_cost_model_after_full_accept_logit_gap_threshold <= 0.0

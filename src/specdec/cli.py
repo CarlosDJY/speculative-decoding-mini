@@ -1117,22 +1117,36 @@ def fit_learned_round_controller_config(
     summary = Table(title="Learned Round Controller Fit")
     summary.add_column("Field")
     summary.add_column("Value")
+    training_summary = payload["training_summary"]
     summary.add_row("Model Type", str(payload["config"]["model_type"]))
+    summary.add_row("Objective", str(training_summary.get("objective_type", "unknown")))
     summary.add_row("Prompt Count", str(payload["prompt_count"]))
     summary.add_row(
         "Generation Count",
         str(payload["collection_summary"]["generation_count"]),
     )
     summary.add_row("Example Count", str(payload["collection_summary"]["example_count"]))
-    summary.add_row(
-        "Positive Label Ratio",
-        str(payload["training_summary"]["positive_label_ratio"]),
-    )
+    if "positive_label_ratio" in training_summary:
+        summary.add_row(
+            "Positive Label Ratio",
+            str(training_summary["positive_label_ratio"]),
+        )
+    if "validation_selection_accuracy" in training_summary:
+        summary.add_row(
+            "Validation Selection Acc",
+            str(training_summary["validation_selection_accuracy"]),
+        )
     summary.add_row(
         "Validation Policy Gain (ms)",
-        str(payload["training_summary"]["validation_policy_gain_ms"]),
+        str(training_summary.get("validation_policy_gain_ms")),
     )
-    summary.add_row("Threshold", str(payload["training_summary"].get("threshold", "artifact")))
+    if "validation_regret_ms" in training_summary:
+        summary.add_row(
+            "Validation Regret (ms)",
+            str(training_summary["validation_regret_ms"]),
+        )
+    if "threshold" in training_summary:
+        summary.add_row("Threshold", str(training_summary["threshold"]))
 
     console.print(summary)
     console.print(f"Saved fit report JSON to: {output_path}")
