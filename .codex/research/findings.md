@@ -1,0 +1,2473 @@
+# Findings & Decisions
+
+## Requirements
+- 在当前项目里构建一个 Speculative Decoding 的 Mini 实现。
+- 优先目标是先建立正确、可维护、可扩展的开发基线，而不是只做一次性实验脚本。
+- 需要把工程文件、规划文件和研究记录持续沉淀到 `.codex/`。
+- 用户后续可能使用 `qwen3.5-0.8b` 作为 draft model，`qwen3.5-4b` 作为 target model。
+- Python 环境必须通过 conda 创建，并使用 CUDA 版 PyTorch。
+
+## Research Findings
+- 标准 speculative decoding 的关键闭环仍然是：draft propose、target verify、modified rejection sampling、all-accept 时额外采样一个 token。
+- 接受概率必须基于“最终采样分布上的概率”，而不是原始 logits。
+- 如果支持 greedy，可以把 greedy 视为 one-hot 的最终分布，这样 acceptance / correction 逻辑仍然统一。
+- Mini 初版避免 `top-k` / `top-p` / batching / 动态 `gamma`，可以显著降低 support 与回滚复杂度。
+- 工程上最适合的主线结构是：
+  - `adapters`
+  - `sampling`
+  - `decoder`
+  - `metrics`
+- 当前已经实现两类 adapter：
+  - `BigramModelAdapter`
+  - `HFModelAdapter`
+- 当前实现已经具备 tokenizer signature 校验，能在接入真实 draft / target 模型时提前发现词表不兼容问题。
+- 当前环境下，fresh conda env 会被用户级 `site-packages` 污染；设置 `PYTHONNOUSERSITE=1` 后，环境隔离恢复正常。
+- 本机已验证：
+  - `conda` 可用
+  - GPU 为 `NVIDIA GeForce RTX 5070 Ti`
+  - CUDA 驱动报告版本为 `13.1`
+  - `torch 2.10.0+cu128` 可正常识别 CUDA
+- 截止 `2026-03-21`，vLLM 官方 GPU 安装文档仍写明运行要求为 `Linux`，并说明 Windows 不原生支持；官方建议 Windows 用户使用 `WSL` 或社区维护分支。
+- 截止 `2026-03-21`，vLLM 官方 GGUF 文档确认支持 GGUF，但标注为 experimental，且当前只支持 single-file GGUF。
+- 截止 `2026-03-21`，SGLang 官方文档中：
+  - ModelScope 可以直接支持
+  - 但 `Transformers fallback` 明确写了不支持 GGUF
+  - Quantization 页面表述为 GGUF “soon support”
+- 因此对于用户当前指定的 `unsloth/Qwen3.5-0.8B-GGUF` 和 `unsloth/Qwen3.5-4B-GGUF`，更合理的 serving 方向是 vLLM，而不是 SGLang。
+- 但对于“我们自己实现 speculative decoding 算法”这件事，当前主线后端仍然更适合使用 `transformers` / `torch` 风格接口，因为 acceptance / correction 需要访问逐步分布，而不仅是普通 serving API。
+- 用户新给出的非 GGUF 候选包括：
+  - `Qwen/Qwen3.5-0.8B-Base` 或 `Qwen/Qwen3.5-0.8B`
+  - `Qwen/Qwen3.5-2B-Base` 或 `Qwen/Qwen3.5-2B`
+  - 以及可选的 `4B`
+- 当前更稳的默认真实模型组合应为：
+  - draft: `Qwen/Qwen3.5-0.8B-Base`
+  - target: `Qwen/Qwen3.5-2B-Base`
+- 这样选的主要原因不是“2B 一定最好”，而是：
+  - Base checkpoint 更适合原始 next-token decoding
+  - 在 16 GB GPU 上，同时加载 draft + target 时，`0.8B + 2B` 比 `0.8B + 4B` 更稳
+  - `0.8B + 4B` 可以作为第二阶段实验，而不是首个默认真实模型路径
+- 当前仓库已经支持通过 YAML 配置驱动真实模型入口：
+  - `python -m specdec.cli run-config --config configs/qwen_pair.example.yaml`
+- 目前 `run-config` 命令只支持 `runtime: transformers`，这是有意为之：
+  - 当前自实现 speculative decoding 主线先要一个可直接访问分布的模型后端
+  - `vLLM` 继续保留为后续 serving / benchmark 方向
+- 真实模型下载已完成：
+  - `Qwen/Qwen3.5-0.8B-Base`
+  - `Qwen/Qwen3.5-2B-Base`
+- 当前本地缓存快照路径为：
+  - `C:\Users\1\.cache\huggingface\hub\models--Qwen--Qwen3.5-0.8B-Base\snapshots\a9a407bcae463285164cc9133995c515379cebe5`
+  - `C:\Users\1\.cache\huggingface\hub\models--Qwen--Qwen3.5-2B-Base\snapshots\982d64a16433b4ece3b33ee53b24a0b416bd979a`
+- 当前下载后的本地体积约为：
+  - `0.8B-Base`: `1.648 GB`
+  - `2B-Base`: `4.257 GB`
+- 当前机器上已成功完成一次真实双模型 speculative decoding 首跑：
+  - prompt: `Speculative decoding is`
+  - decode: `gamma=2`, `max_new_tokens=8`, `greedy`
+  - generated text: `a technique that predicts the next token in`
+  - acceptance rate: `0.4444`
+  - tokens per target call: `1.6`
+- 当前真实模型路径仍有两类非阻塞提示：
+  - 未设置 HF token，因此会有 unauthenticated request 提示
+  - Qwen 相关加速库未安装，因此会 fallback 到 torch 实现
+- 真实模型 benchmark 已完成，输出文件为：
+  - `outputs/benchmarks/benchmark_20260321_045435.json`
+- 当前 benchmark 条件：
+  - prompt: `Speculative decoding is`
+  - decode: `gamma=4`, `max_new_tokens=64`, `greedy`
+  - warmup: `1`
+  - repeats: `3`
+- 当前 benchmark 结果：
+  - target-only:
+    - wall time: `17.863 s`
+    - throughput: `3.583 tok/s`
+    - target calls: `64`
+    - peak GPU memory: `3.564 GB`
+  - speculative:
+    - wall time: `31.284 s`
+    - throughput: `2.046 tok/s`
+    - target calls: `24`
+    - draft calls: `91`
+    - acceptance rate: `0.4505`
+    - tokens per target call: `2.667`
+    - peak GPU memory: `4.967 GB`
+  - comparison:
+    - speedup vs target-only: `0.571x`
+    - target call reduction: `62.5%`
+    - extra peak GPU memory: `1.403 GB`
+- 关键解释：
+  - 当前 speculative decoding 已经显著减少了 target 调用次数
+  - 但由于当前实现没有使用 KV cache，draft 侧还要做大量完整前向，导致总 wall-clock 反而更慢
+  - 同时当前 Qwen 路径缺少更快的可选加速库，继续放大了 wall-clock 劣势
+- 正确性方面已补充确认：
+  - 在上述 greedy benchmark 条件下，target-only 与 speculative 的生成 token 序列完全一致
+  - 完整文本输出也完全一致
+
+## Technical Decisions
+| Decision | Rationale |
+|----------|-----------|
+| 使用 `src/` layout 和可编辑安装 | 更适合持续开发、测试和后续模块扩展 |
+| `torch` 不在 `pyproject.toml` 里作为普通 pip 依赖主导安装 | 需要优先保证 CUDA 轮子，而不是让 pip 默认拉取 CPU 版 |
+| 将环境复现责任拆成 `environment.yml` + `scripts/create_env.ps1` | 既有声明式定义，也有 Windows 下的快捷脚本 |
+| 保留 `configs/qwen_pair.example.yaml` | 为后续接入真实 Qwen draft/target 组合预留工程入口 |
+| 新增 `configs/vllm_qwen_gguf.example.yaml` | 将 GGUF + ModelScope + vLLM 的 serving 路线单独文档化，避免与当前核心算法后端混淆 |
+| 默认真实模型对使用 `Qwen/Qwen3.5-0.8B-Base` + `Qwen/Qwen3.5-2B-Base` | 这是当前机器上更稳的首个真实模型路径 |
+| 额外保留 `4B` 候选配置 | 为后续在同一机器上尝试更大 target 预留路径，但不作为第一默认值 |
+| 为真实模型运行增加 `run-config` 命令与 YAML loader | 让真实模型首跑更可复现，也方便后续调整模型对、采样和 decode 参数 |
+| 当前不把 `vLLM` 作为 `0.8B-Base + 2B-Base` 首轮真实模型主后端 | 真实 speculative decoding 内核当前需要直接访问分布；先把 `transformers` 路径跑通更稳 |
+| 当前 benchmark 结论优先用于定位“为什么没加速”，而不是为了证明首版已经具备性能优势 | 首版的目标仍是 correctness-first，benchmark 结果主要用于指导下一步优化 |
+| 首版验证以 toy tests + CLI smoke run 为主 | 能快速闭环 correctness，同时保留后续接真实模型的余地 |
+
+## Issues Encountered
+| Issue | Resolution |
+|-------|------------|
+| 仓库最初几乎为空，缺少现成结构 | 按 from-scratch 项目方式设计工程骨架 |
+| `conda run` 在并行执行下偶发临时文件锁问题 | 后续测试与验证改用环境内的 `python.exe` / `ruff.exe` |
+| editable install 生成了 `egg-info` 产物 | 清理文件并通过 `.gitignore` 忽略后续安装产物 |
+
+## Resources
+- 规划文件：`.codex/plans/task_plan.md`
+- 技术笔记：`.codex/research/speculative_decoding_tech_notes.md`
+- 决策记录：`.codex/research/implementation_decisions.md`
+- 环境定义：`environment.yml`
+- 环境脚本：`scripts/create_env.ps1`
+- Qwen 样例配置：`configs/qwen_pair.example.yaml`
+- 主入口 CLI：`src/specdec/cli.py`
+- 原始论文：https://arxiv.org/abs/2302.01318
+- Hugging Face assisted decoding 文档：https://huggingface.co/docs/transformers/en/assisted_decoding
+
+## Visual/Browser Findings
+- 原始论文摘要强调：通过更快的 draft model 提案，再通过 modified rejection sampling 保持 target 分布不变。
+- Hugging Face 文档强调：assistant / target 最好共享 tokenizer，且常规 assisted decoding 不支持 batched inputs。
+
+---
+*Update this file after every 2 view/browser/search operations*
+*This prevents visual information from being lost*
+
+## 2026-03-21 Addendum
+- After switching the SmolLM2 target-only reference to an exact/full-forward baseline,
+  the remaining mismatch versus speculative decoding is no longer explained by the
+  old session-kernel drift hypothesis alone.
+- The current decoder is still implementing the exact-sampling correction rule
+  `max(0, p - q)` on rejection.
+- Under `sampling.strategy = greedy`, that correction rule is not equivalent to greedy
+  target-only decoding, which chooses `argmax(p)`.
+- Therefore, "pathwise token match against greedy target-only" should be treated as a
+  stronger requirement than the current exact-sampling decoder semantics.
+
+## 2026-03-21 Greedy Follow-up
+- A dedicated deterministic greedy path is a better engineering fit than reusing the
+  exact-sampling rejection branch under `sampling.strategy = greedy`.
+- On the SmolLM2 cached-batched track, combining:
+  - deterministic greedy verify/correct
+  - exact/full-forward target-only baseline
+  - post-commit target-session refresh on the committed greedy target path
+  restored exact correctness against target-only while further reducing target calls.
+
+## 2026-03-21 Target Refresh Optimization Hypothesis
+- The current greedy cached-batched implementation refreshes the target session after
+  every committed correction/extra token to avoid cross-round drift from repeated
+  single-token cached appends.
+- A more promising optimization than replacing `start_session(full_ids)` with
+  `append_token(...)` is to avoid materializing that final committed target token at
+  round end altogether.
+- Candidate invariant:
+  - keep the target session anchored at the committed prefix *before* the last emitted
+    target token
+  - carry that one emitted token as deferred state into the next round
+  - fold it into the next round's `append_tokens(...)` batched verify call
+- Why this looks promising:
+  - it stays on the SmolLM2 path that already probed well: multi-token cached verify
+  - it may remove the extra per-round target forward currently spent in
+    `start_session(full_ids)`
+  - it avoids relying on repeated cross-round single-token `append_token(...)`
+    semantics, which are the known drift source
+
+## 2026-03-21 Deferred Target Token Outcome
+- The deferred target-token design works on the real SmolLM2 greedy cached-batched path
+  without breaking exact correctness against the exact/full-forward target-only baseline.
+- Real-model result after implementation:
+  - `target_model_calls`: `32 -> 17`
+  - `draft_model_calls`: stayed at `80`
+  - correctness booleans remained all `true`
+- The profile signal is especially strong:
+  - `hf.adapter.start_session`: `17 calls / 612.8 ms -> 2 calls / 68.5 ms`
+  - `decoder.advance_target_after_commit`: effectively disappeared as a cost bucket
+  - speculative profile wall-clock improved from about `5.166 s` to about `4.231 s`
+- The main remaining bottleneck is now more clearly draft-side proposal latency rather
+  than target-session refresh overhead.
+
+## 2026-03-21 Deferred Target Token Result
+- Implemented the deferred-target-token path on the SmolLM2 cached-batched greedy
+  track:
+  - do not materialize the committed target correction/extra token at round end
+  - carry it into the next round's `append_tokens(...)` verify continuation instead
+- Correctness status:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `19 passed`
+  - real-model correctness remained exact:
+    - `token_ids_match = true`
+    - `generated_text_match = true`
+    - `full_text_match = true`
+- New artifacts:
+  - benchmark single run:
+    - `outputs/benchmarks/benchmark_20260321_183847.json`
+  - benchmark repeated runs:
+    - `outputs/benchmarks/benchmark_20260321_184026.json`
+  - sequential profile:
+    - `outputs/profiles/profile_20260321_184159.json`
+- What improved materially:
+  - `target_model_calls` dropped from `32` to `17`
+  - `tokens_per_target_call` increased from `2.0` to about `3.765`
+  - `hf.adapter.start_session` dropped from `17` calls / about `612.8 ms` to
+    `2` calls / about `109.8 ms`
+  - `decoder.advance_target_after_commit` is now effectively free in the profile
+- What did not improve:
+  - wall-clock still did not beat the previous speculative path or target-only
+    baseline on this stack
+  - the sequential profile is still dominated by draft-side proposal work:
+    - `decoder.propose`: about `4082.2 ms`
+    - `hf.session.append_token`: about `4828.4 ms` across `79` calls
+- Current interpretation:
+  - the target refresh workaround was real overhead, but it was not the main
+    wall-clock limiter
+  - after removing most of that tax, the dominant remaining bottleneck is still
+    draft-side eager single-token decode latency on the current `transformers`
+    runtime path
+
+## 2026-03-21 Benchmark Measurement Cleanup
+- The old `benchmark-config` flow was mixing benchmark work with repeated model reloads
+  and separate correctness/prompt-length passes, which made `gamma=2` vs `gamma=4`
+  comparisons noisier than they should have been.
+- `benchmark_transformers_config(...)` has now been refactored to:
+  - load the draft and target models once
+  - reuse the same prompt ids
+  - measure scenarios in an interleaved order inside one process
+- A new CLI command is available for shared-process gamma comparisons:
+  - `python -m specdec benchmark-gamma-sweep-config --config ... --gammas 2 --gammas 4`
+- Verified with:
+  - `ruff check src/specdec tests`
+  - `pytest tests` (`23 passed`)
+- New benchmark artifacts:
+  - `outputs/benchmarks/benchmark_gamma_sweep_20260321_191222.json`
+  - `outputs/benchmarks/benchmark_20260321_191303.json`
+- Controlled shared-process sweep result:
+  - `target_only`: `1.601 s`
+  - `gamma=2`: `3.308 s`
+  - `gamma=4`: `3.281 s`
+- Updated interpretation:
+  - the earlier impression that `gamma=2` was clearly best was at least partly
+    caused by measurement noise
+  - on the current SmolLM2 + HF eager path, `gamma=2` and `gamma=4` are effectively
+    tied in wall-clock, while `gamma=4` reduces more target calls
+  - the main performance problem is still draft-side cached single-token decode latency,
+    not target verify
+
+## 2026-03-21 Draft Cached-Append Sanity Check
+- Ran a direct microbenchmark on `HuggingFaceTB/SmolLM2-135M` to compare:
+  - cached single-token append
+  - exact full forward next-token logits
+- Across prefix lengths `4, 8, 16, 32, 64`:
+  - cached append was about `36-40 ms`
+  - full forward was about `39-48 ms`
+- This means the cached draft path is only modestly better than full forward on the
+  current runtime, so the speculative slowdown is not explained by a tiny Python bug
+
+## 2026-03-22 Delayed Logit-Gap Activation Follow-up
+- Finished the end-to-end migration for the new decode field:
+  - `proposal_logit_gap_start_step`
+- Engineering hardening completed together with the behavior change:
+  - `src/specdec/decoder.py`
+    - the greedy logit-gap signal is now computed only when the current proposal depth
+      reaches `proposal_logit_gap_start_step`
+  - `src/specdec/benchmarking.py`
+    - benchmark/profile payload metadata now includes
+      `proposal_logit_gap_start_step`
+    - shared decode/sampling config payload generation was centralized to reduce future
+      metadata drift
+  - tests now cover:
+    - YAML loading of `proposal_logit_gap_start_step`
+    - validation failure on invalid values
+    - greedy decoder behavior difference between immediate and delayed activation
+    - benchmark metadata regression via `_shared_generation_config_payload(...)`
+- Verification:
+  - `ruff check src/specdec tests`
+
+## 2026-03-22 Round Gating & Quantization Follow-up
+- Added a second conservative round-level fallback on top of the existing
+  `single_step` machinery:
+  - `round_single_step_after_low_accept_rounds`
+  - `round_single_step_low_accept_max_accepted_tokens`
+- This new path is correctness-safe by construction on the maintained decoder path
+  because it only changes round sizing and never changes verify/correction semantics.
+- Real-model trace summary on the maintained SmolLM2 path:
+  - artifact:
+    - `outputs/analysis/round_trace_summary_latest.json`
+  - observed speculative round histogram:
+    - `accepted_count = 2`: `17` rounds
+    - `accepted_count = 1`: `6` rounds
+    - `accepted_count = 0`: `2` rounds
+  - implication:
+    - pure zero-accept cooldown is too sparse on the maintained prompt
+    - a low-accept (`<= 1`) signal is materially more common
+- Real-model low-accept gating result:
+  - artifact:
+    - `outputs/analysis/low_accept_compare_20260322_084815.json`
+  - `low_accept_1x1` is clearly worse than base:
+    - speculative wall-clock about `1.912 s -> 2.283 s`
+    - target calls `26 -> 32`
+    - draft calls `49 -> 53`
+  - `low_accept_2x1` is also worse than base on this path:
+    - speculative wall-clock about `1.912 s -> 2.157 s`
+    - target/draft calls stayed effectively at base
+  - current interpretation:
+    - a more frequent conservative signal does not help if it re-inflates target
+      verify cost faster than it saves draft work
+- Installed `bitsandbytes 0.49.2` into the active `specdec` conda environment for
+  direct draft quantization experiments.
+- Quantized draft probe result:
+  - artifact:
+    - `outputs/analysis/quantization_probe_latest.json`
+  - `bitsandbytes_8bit` draft loading works on this Windows machine in:
+    - static cache + compile config
+    - static cache + eager config
+    - dynamic cache + eager config
+- Important runtime finding:
+  - the `quantization + compile` combination is not trustworthy on the maintained
+    path because it emits repeated `skipping cudagraphs due to multiple devices`
+    and empty CUDA graph warnings
+  - repo hardening change:
+    - `HFModelConfig` now rejects `compile_enabled=true` together with
+      non-null `quantization`
+- Real-model quantized benchmark result:
+  - artifact:
+    - `outputs/analysis/quantization_compare_20260322_085258.json`
+  - baseline full-precision draft:
+    - speculative wall-clock about `1.903 s`
+  - `bitsandbytes_8bit + static eager`:
+    - speculative wall-clock about `7.971 s`
+  - `bitsandbytes_8bit + dynamic eager`:
+    - speculative wall-clock about `8.012 s`
+  - current interpretation:
+    - on the current native-Windows HF-native stack, draft-side `bitsandbytes`
+      quantization is strongly net-negative for wall-clock
+    - a quantized checkpoint or quantized loading mode is not enough by itself;
+      the serving/runtime kernel path matters more than parameter bit-width here
+
+## 2026-03-22 ONNX Draft Spike
+- Added an experimental `ONNXModelAdapter` and a reproducible CLI entrypoint:
+  - `python -m specdec.cli onnx-draft-spike ...`
+- Engineering scope of this spike:
+  - draft-only ONNX adapter
+  - keep the target path on the maintained HF SmolLM2-1.7B route
+  - keep the speculative decoder core unchanged
+- Environment finding:
+  - `onnxruntime-gpu==1.22.0` can be installed into the `specdec` conda env
+  - but on this Windows machine the user-site contamination issue still matters
+  - when validating ONNX Runtime providers, use:
+    - `python -s ...`
+    - or `PYTHONNOUSERSITE=1`
+  - otherwise the process may silently import the wrong user-site `onnxruntime`
+- Confirmed ONNX model structure from `onnx-community/SmolLM2-135M-ONNX`:
+  - model card states it is an ONNX conversion of `HuggingFaceTB/SmolLM2-135M`
+  - the repo exposes multiple quantized ONNX graphs including:
+    - `model_int8.onnx`
+    - `model_uint8.onnx`
+    - `model_bnb4.onnx`
+- Session-shape finding:
+  - `model_int8.onnx` accepts:
+    - merged prompt input (`input_ids`, `attention_mask`, `position_ids`)
+    - explicit `past_key_values.*`
+  - therefore it can be wrapped by the existing `ModelSession` contract without
+    changing the decoder core
+- ORT provider spike result:
+  - with clean env isolation, ONNX Runtime reports:
+    - `CUDAExecutionProvider`
+    - `CPUExecutionProvider`
+  - however the naive CUDA-provider path is not yet attractive:
+    - the first `Run()` call showed a very large warmup/initialization cost
+    - this spike therefore prioritized `CPUExecutionProvider` first
+- Draft microbenchmark result on the maintained prompt:
+  - ONNX `model_int8.onnx` + CPU provider:
+    - `start_session`: about `38.0 ms`
+    - `append_token`: about `24.8 ms`
+  - HF draft `HuggingFaceTB/SmolLM2-135M` + BF16 GPU:
+    - `start_session`: about `340.3 ms`
+    - `append_token`: about `29.2 ms`
+  - interpretation:
+    - a CPU ONNX quantized draft can be competitive on per-step draft latency
+    - especially for prompt/session startup
+- End-to-end real speculative result with ONNX `model_int8.onnx` draft on CPU:
+  - target-only:
+    - wall-clock about `1.731 s`
+  - speculative:
+    - wall-clock about `2.404 s`
+    - `target_model_calls = 29`
+    - `draft_model_calls = 78`
+    - `acceptance_rate ≈ 0.6727`
+  - correctness remained exact against target-only in greedy mode
+- Follow-up ONNX graph comparison on CPU:
+  - `model_int8.onnx`
+    - `start_session ≈ 41.7 ms`
+    - `append_token ≈ 24.7 ms`
+  - `model_uint8.onnx`
+    - `start_session ≈ 37.2 ms`
+    - `append_token ≈ 23.4 ms`
+  - `model_bnb4.onnx`
+    - `start_session ≈ 23.5 ms`
+    - `append_token ≈ 22.6 ms`
+- End-to-end real speculative result with ONNX `model_bnb4.onnx` draft on CPU:
+  - target-only:
+    - wall-clock about `1.620 s`
+  - speculative:
+    - wall-clock about `2.762 s`
+    - `target_model_calls = 31`
+    - `draft_model_calls = 81`
+    - `acceptance_rate ≈ 0.5833`
+  - correctness remained exact against target-only in greedy mode
+- Key interpretation:
+  - a faster draft kernel is not sufficient by itself
+  - the ONNX quantized draft graphs improved per-step draft runtime but degraded
+    draft quality enough to lower acceptance and increase total draft/target work
+  - on this maintained path:
+    - `model_int8.onnx` is a better ONNX draft candidate than `model_bnb4.onnx`
+      because it preserves acceptance better
+    - but neither ONNX draft variant currently beats the maintained HF BF16 draft
+      path end-to-end
+- Most promising next ONNX-specific optimization:
+  - add ORT I/O binding / device-resident KV handling before judging the CUDA path
+  - the current naive ORT calls still pay host/device transfer overheads
+    - pass
+  - `pytest tests`
+    - `68 passed`
+- New artifacts:
+  - profile, immediate activation:
+    - `outputs/profiles/profile_20260322_064515.json`
+  - profile, delayed activation:
+    - `outputs/profiles/profile_20260322_064640.json`
+  - benchmark, immediate activation:
+    - `outputs/benchmarks/benchmark_20260322_064805.json`
+  - benchmark, delayed activation:
+    - `outputs/benchmarks/benchmark_20260322_064825.json`
+- Profile comparison, `gamma=2`, `proposal_logit_gap_threshold=1.0`:
+  - `start_step = 1`
+    - wall time:
+      - `1.761 s`
+    - `draft_model_calls = 41`
+    - `target_model_calls = 29`
+    - `decoder.greedy_proposal_logit_gap`
+      - `41 calls`
+      - `20.1 ms`
+    - `hf.session.append_token`
+      - `13 calls`
+      - `324.3 ms`
+    - `hf.cudagraphs_decode.thin_forward`
+      - `16 calls`
+      - `392.1 ms`
+  - `start_step = 2`
+    - wall time:
+      - `4.015 s`
+    - `draft_model_calls = 49`
+    - `target_model_calls = 26`
+    - `decoder.greedy_proposal_logit_gap`
+      - `24 calls`
+      - `56.9 ms`
+    - `hf.session.append_token`
+      - `24 calls`
+      - `1131.4 ms`
+    - `hf.cudagraphs_decode.thin_forward`
+      - `26 calls`
+      - `1162.1 ms`
+- Benchmark comparison, same maintained SmolLM2 path:
+  - `start_step = 1`
+    - target-only:
+      - `1.689 s`
+    - speculative:
+      - `2.284 s`
+    - `target_call_reduction_ratio = 54.69%`
+    - correctness remained exact
+  - `start_step = 2`
+    - target-only:
+      - `1.430 s`
+    - speculative:
+      - `1.791 s`
+    - `target_call_reduction_ratio = 59.38%`
+    - correctness remained exact
+- Current interpretation:
+  - Delaying the heuristic reduces how often the logit-gap signal is computed, but it
+    also allows many more real draft decode steps to happen.
+  - On this runtime, that draft-side cost is much larger than the signal cost we saved.
+  - The profiled slowdown for `start_step = 2` is especially large because the
+    profiling path adds synchronization and bookkeeping around many more small draft
+    calls.
+  - The benchmark signal is more trustworthy for real wall-clock:
+    - `start_step = 2` looks directionally better than `start_step = 1`
+    - but it is still slower than target-only
+  - Therefore, "make the heuristic cheaper" is not the main remaining lever.
+  - The main remaining lever is still reducing the runtime cost of draft decode itself,
+    especially single-token append/forward work.
+  alone.
+- Practical consequence:
+  - further meaningful speedups likely require either
+    - a more decode-optimized runtime/backend
+    - or additional structural reductions in draft-side forward work
+
+## 2026-03-21 Greedy Logits Lifecycle Optimization
+- The HF adapter was paying a real implementation tax by converting every next-token logits
+  tensor to CPU `float64` immediately, even on the greedy path where speculative decoding
+  only needed `argmax`.
+- Implemented changes:
+  - keep HF cached logits on the model device
+  - delay CPU `float64` conversion until `Sampler.distribution_from_logits(...)`
+  - cache the model input device instead of resolving it on every append
+  - let benchmark/profile/correctness runs call speculative generation with
+    `collect_traces=False`
+- Verification:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `24 passed`
+- New artifacts:
+  - `outputs/benchmarks/benchmark_gamma_sweep_20260321_194147.json`
+  - `outputs/profiles/profile_20260321_194228.json`
+- Draft microbenchmark improvement on `SmolLM2-135M`:
+  - cached append improved from roughly `36-40 ms` to roughly `33-35 ms`
+- Controlled shared-process sweep improvement:
+  - `gamma=2`: `3.308 s -> 3.062 s`
+  - `gamma=4`: `3.281 s -> 3.013 s`
+- Updated interpretation:
+  - this optimization helped materially, so the eager CPU logits conversion really was part
+    of the wall-clock problem
+  - however, the overall system is still dominated by draft-side forward latency on the
+    current HF eager runtime
+  - `gamma=4` currently looks slightly better than `gamma=2` in the cleaned-up benchmark
+
+## 2026-03-21 Trace / Clone Lightening Pass
+- Implemented a second low-risk runtime cleanup:
+  - `collect_traces=False` now truly disables round-trace creation/mutation
+  - removed the unused `distribution_shape` field from `ProposalStep`
+  - reduced remaining HF cached-path `clone()` usage on append / append_tokens / rewind
+- Verification:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `24 passed`
+- Reliable new artifacts:
+  - `outputs/benchmarks/benchmark_gamma_sweep_20260321_195134.json`
+  - `outputs/profiles/profile_20260321_195215.json`
+- Discarded noisy parallel-run artifacts:
+  - `outputs/benchmarks/benchmark_gamma_sweep_20260321_194958.json`
+  - `outputs/profiles/profile_20260321_194946.json`
+- Full shared-process gamma sweep on the current code shows:
+  - `gamma=2` is now the best wall-clock point again
+  - `gamma=4` remains close but not better
+  - `gamma>=5` is clearly worse because draft-side cost dominates
+- Sequential profile comparison shows further improvement:
+  - speculative wall time: `2.712 s -> 2.399 s`
+  - `hf.session.append_token`: `2121.9 ms -> 1880.4 ms`
+  - `hf.session.append_tokens`: `518.2 ms -> 453.8 ms`
+- Updated interpretation:
+  - these clone/trace reductions were worthwhile
+  - the main remaining bottleneck is still draft-side eager cached decode latency
+  - current best practical config remains `gamma=2`, so no config change is needed now
+
+## 2026-03-21 HF StaticCache + torch.compile Spike
+- Added an opt-in HF runtime experiment surface on each model config:
+  - `cache_implementation: dynamic | static`
+  - `max_cache_len`
+  - `compile_enabled`
+  - `compile_fullgraph`
+  - `compile_dynamic`
+  - `compile_backend`
+  - `compile_mode`
+- Added a draft-only spike config:
+  - `configs/smollm2_pair_static_draft.example.yaml`
+- Added guardrails:
+  - `compile_enabled` now requires `cache_implementation: static`
+  - benchmark/profile payloads now record draft/target cache and compile settings
+  - the compile path now fails with a clear actionable error instead of exposing the raw
+    backend exception
+- Important cache-semantics finding:
+  - HF `StaticCache` exposes a top-level `crop()` entrypoint
+  - but its underlying `StaticLayer` does not support true rewind/crop semantics
+  - therefore a `StaticCache` session must not be treated as rewindable inside the
+    speculative decoder
+  - the session capability check was tightened and a regression test now locks this in
+- Environment finding:
+  - on the current Windows `specdec` env, enabling `compile_enabled: true` fails at runtime
+    with the wrapped message:
+    - `Compiled Hugging Face forward failed. Disable compile_enabled or fix the local torch.compile/Triton setup`
+  - this is consistent with the earlier direct spike failure caused by missing Triton support
+- Isolated draft microbenchmark result on `HuggingFaceTB/SmolLM2-135M`:
+  - dynamic cached single-token decode:
+    - about `49.6 ms/token`
+  - static cached single-token decode:
+    - about `46.4 ms/token`
+  - isolated speedup:
+    - about `1.07x`
+- But the end-to-end speculative benchmark went the opposite direction:
+  - dynamic draft config artifact:
+    - `outputs/benchmarks/benchmark_20260321_220606.json`
+    - speculative wall time: `2.226 s`
+    - speculative throughput: `28.76 tok/s`
+    - speculative peak GPU memory: `3.461 GB`
+  - static-draft spike artifact:
+    - `outputs/benchmarks/benchmark_20260321_220736.json`
+    - speculative wall time: `2.901 s`
+    - speculative throughput: `22.07 tok/s`
+    - speculative peak GPU memory: `4.006 GB`
+  - correctness remained exact in both runs
+- Static-draft profile artifact:
+  - `outputs/profiles/profile_20260321_220839.json`
+- Key profile reading for the static-draft spike:
+  - `hf.forward_causal_lm`:
+    - `105` calls
+    - about `2705.7 ms`
+  - `hf.session.append_token`:
+    - `78` calls
+    - about `2273.7 ms`
+  - `hf.session.fork`:
+    - `25` calls
+    - about `71.5 ms`
+- Updated interpretation:
+  - the slowdown is not mainly explained by `fork()` / deepcopy overhead
+  - on this stack, eager `StaticCache` append latency is itself worse than the current
+    dynamic-cache path in the real speculative loop
+  - therefore `StaticCache` alone is not a viable wall-clock win here
+  - the only clearly promising next lever inside the HF-native path is making
+    `torch.compile` actually available, or otherwise changing the decode runtime/kernel path
+
+## 2026-03-21 HF Compile Usability Follow-Up
+- Re-read the local `transformers 5.3.0` implementation and confirmed the key path:
+  - `transformers.generation.configuration_utils.CompileConfig`
+  - `transformers.modeling_utils.PreTrainedModel.get_compiled_call`
+- Important source-level conclusion:
+  - `get_compiled_call(...)` simply forwards `CompileConfig.to_dict()` into
+    `torch.compile(self.__call__, ...)`
+  - so any backend-specific incompatibility with `mode` is not absorbed by
+    `transformers`; it leaks straight through
+- Direct local runtime confirmation:
+  - `backend='cudagraphs'` with `mode='reduce-overhead'` fails
+  - `backend='cudagraphs'` with `mode=None` works
+  - `backend='aot_eager'` works, but passing `mode='reduce-overhead'` only creates an
+    "ignored extra kwargs" warning
+- Project changes made:
+  - `HFModelConfig.compile_mode` is now nullable
+  - YAML loader now correctly reads `compile_mode: null`
+  - HF adapter now only passes `compile_mode` through for `inductor`
+  - `aot_eager` and `cudagraphs` are normalized to `mode=None`
+  - the draft-only static example config now defaults to:
+    - `compile_enabled: true`
+    - `compile_backend: aot_eager`
+    - `compile_mode: null`
+- Verification:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `32 passed`
+  - real adapter smoke succeeded for both:
+    - `aot_eager`
+    - `cudagraphs`
+  - in both smoke runs:
+    - `session._compiled_forward is True`
+    - static-cache `append_token(...)` completed successfully
+- New artifacts:
+  - compiled draft small benchmark:
+    - `outputs/benchmarks/benchmark_20260321_223608.json`
+- Updated draft single-token microbenchmark on `HuggingFaceTB/SmolLM2-135M`
+  using the same warmed session:
+  - eager static:
+    - about `30.02 ms/token`
+  - `aot_eager` static:
+    - about `33.64 ms/token`
+  - `cudagraphs` static:
+    - about `44.12 ms/token`
+- End-to-end compiled draft benchmark summary:
+  - target-only:
+    - `1.2127 s`
+  - speculative:
+    - `2.7697 s`
+  - speedup vs target-only:
+    - `0.4378x`
+  - target-call reduction:
+    - `59.38%`
+- Updated interpretation:
+  - the HF-native compiled static draft path is now **usable**
+  - but on the current Windows + PyTorch 2.10 + HF stack, it is not yet a speed win
+  - this points away from "compile was simply unavailable" and toward a harder runtime
+    question:
+    - the available non-inductor backends are functionally usable here, but not the
+      decode kernel win we need
+
+## 2026-03-21 Cudagraphs Step-Begin Follow-up
+- The first `cudagraphs` benchmark was misleadingly bad because the runtime was not
+  marking per-step boundaries for the compiled decode loop.
+- Added a small HF-native runtime glue layer:
+  - when the compiled backend is `cudagraphs`, call
+    `torch.compiler.cudagraph_mark_step_begin()` before each compiled forward
+- Also extended run/benchmark/profile payloads so they now record:
+  - `draft_compile_backend`
+  - `draft_compile_mode`
+  - `target_compile_backend`
+  - `target_compile_mode`
+- Added a dedicated reusable config:
+  - `configs/smollm2_pair_static_draft_cudagraphs.example.yaml`
+- Verification:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `33 passed`
+- New benchmark artifacts:
+  - dynamic draft reference:
+    - `outputs/benchmarks/benchmark_20260321_223617.json`
+  - compiled `aot_eager` draft:
+    - `outputs/benchmarks/benchmark_20260321_223654.json`
+  - compiled `cudagraphs` draft after step-begin fix:
+    - `outputs/benchmarks/benchmark_20260321_224322.json`
+- New profile artifacts:
+  - dynamic draft:
+    - `outputs/profiles/profile_20260321_224009.json`
+  - compiled `aot_eager` draft:
+    - `outputs/profiles/profile_20260321_224041.json`
+  - compiled `cudagraphs` draft after step-begin fix:
+    - `outputs/profiles/profile_20260321_224412.json`
+- Directional benchmark comparison on the same prompt / decode settings:
+  - dynamic speculative:
+    - `3.3514 s`
+  - compiled `aot_eager` speculative:
+    - `3.5807 s`
+  - compiled `cudagraphs` speculative:
+    - `2.4827 s`
+  - correctness stayed exact:
+    - `token_ids_match = true`
+- Key profile comparison:
+  - dynamic speculative:
+    - `wall_time_sec`: `3.4217`
+    - `hf.forward_causal_lm`: `3381.8 ms`
+    - `hf.session.append_token`: `2722.8 ms`
+    - `decoder.propose`: `1866.6 ms`
+  - compiled `aot_eager` speculative:
+    - `wall_time_sec`: `3.1284`
+    - `hf.forward_causal_lm`: `2992.8 ms`
+    - `hf.session.append_token`: `2512.7 ms`
+    - `decoder.propose`: `1658.1 ms`
+  - compiled `cudagraphs` speculative:
+    - `wall_time_sec`: `2.5477`
+    - `hf.forward_causal_lm`: `2416.5 ms`
+    - `hf.session.append_token`: `1917.6 ms`
+    - `decoder.propose`: `1290.2 ms`
+- Updated interpretation:
+  - compile usability is no longer the blocker
+  - `cudagraphs` plus explicit step-boundary marking is now the best HF-native compiled
+    draft backend tested on this machine
+  - however, even this improved path is still slower than target-only within the same
+    benchmark artifact:
+    - target-only: `1.5771 s`
+    - speculative with compiled `cudagraphs` draft: `2.4827 s`
+  - so the remaining work is now about deeper decode efficiency, not basic compile
+    bring-up
+
+## 2026-03-21 Inductor + Triton Spike
+- Goal of this spike:
+  - test whether the project can move from the currently working HF-native compiled
+    `cudagraphs` path onto a real `inductor` path for draft static decode
+- Local environment facts in the conda `specdec` env:
+  - Python: `3.11.15`
+  - `torch`: `2.10.0+cu128`
+  - CUDA wheel: `12.8`
+  - `torch.compiler.list_backends()`:
+    - `['cudagraphs', 'inductor', 'openxla', 'tvm']`
+  - importing `triton` fails:
+    - `ModuleNotFoundError: No module named 'triton'`
+  - `pip show` confirms:
+    - `torch` is installed
+    - `triton` is not installed
+    - `pytorch-triton` is not installed
+- Minimal local runtime result:
+  - `torch.compile(..., backend='inductor')` fails immediately with
+    `TritonMissing`
+  - this is independent of `mode`:
+    - default mode: fail
+    - `mode='reduce-overhead'`: fail
+    - `mode=None`: fail
+- Local source confirmation from PyTorch:
+  - `torch/_inductor/scheduler.py` checks `has_triton()` before constructing the GPU
+    backend
+  - on GPU devices, lack of Triton raises `TritonMissing`
+  - `torch/_inductor/exc.py` defines the exact user-facing error:
+    - `Cannot find a working triton installation. Either the package is not installed
+      or it is too old.`
+- Package availability checks on the current native Windows platform:
+  - `pip index versions triton`:
+    - no matching distribution
+  - `pip install --dry-run triton`:
+    - no matching distribution
+  - `pip install --dry-run pytorch-triton --index-url https://download.pytorch.org/whl/cu128`:
+    - no matching distribution
+  - `pip install --dry-run pytorch-triton --index-url https://download.pytorch.org/whl/nightly/cu128`:
+    - no matching distribution
+- Project-level smoke result:
+  - real `HFModelAdapter` with:
+    - `cache_implementation='static'`
+    - `compile_enabled=True`
+    - `compile_backend='inductor'`
+  - fails on the first compiled draft append with the project wrapper:
+    - `Compiled Hugging Face forward failed. Disable compile_enabled or fix the local torch.compile/Triton setup for this environment.`
+- Official-source conclusion:
+  - PyTorch documents GPU Inductor as Triton-based
+  - official Triton support is Linux
+  - PyTorch release notes only advertise Windows `TorchInductor CPU` as a prototype,
+    not Windows CUDA Inductor
+  - therefore, native `Windows + CUDA + inductor` is not currently an officially
+    supported path for this project
+- Practical engineering conclusion for this repository:
+  - on the current machine, `inductor + Triton` should be treated as blocked on native
+    Windows
+  - the best viable HF-native compiled route remains:
+    - `cudagraphs`
+  - if we want a true official `inductor` spike next, it should happen under:
+    - Linux / WSL2
+- Key official references used:
+  - PyTorch 2.x overview:
+    - https://docs.pytorch.org/get-started/pytorch-2.0/
+  - PyTorch release notes:
+    - https://github.com/pytorch/pytorch/releases
+  - official PyTorch Windows / upstream Triton issue:
+    - https://github.com/pytorch/pytorch/issues/122094
+  - Triton official README / compatibility:
+    - https://github.com/triton-lang/triton
+
+## 2026-03-21 Post-Inductor Native Windows Direction
+- Looked at PyTorch issue:
+  - https://github.com/pytorch/pytorch/issues/163801
+- Why it is not the main lever for the current machine:
+  - the issue is about Triton wheel / bundled `ptxas` behavior on newer CUDA 13 style
+    environments and Linux-side Triton packaging concerns
+  - our current native Windows blocker is earlier and more basic:
+    - no official native Windows Triton path is available
+    - local `inductor` fails before that wheel-packaging class of problem matters
+- Therefore the practical native-Windows optimization line remains:
+  - continue with `cudagraphs`
+
+## 2026-03-21 Cudagraphs Follow-up Sweep
+- Ran a shared-process gamma sweep on the compiled `cudagraphs` draft config:
+  - artifact:
+    - `outputs/benchmarks/benchmark_gamma_sweep_20260321_230514.json`
+- Results:
+  - target-only:
+    - `1.6301 s`
+  - speculative `gamma=1`:
+    - `2.4539 s`
+  - speculative `gamma=2`:
+    - `2.4881 s`
+  - speculative `gamma=3`:
+    - `2.5738 s`
+  - speculative `gamma=4`:
+    - `2.6167 s`
+  - speculative `gamma=5`:
+    - `3.1795 s`
+  - speculative `gamma=6`:
+    - `3.2418 s`
+  - correctness stayed exact for every tested gamma:
+    - `token_ids_match = true`
+- Updated interpretation:
+  - after the draft path became materially faster under `cudagraphs`, the best gamma did
+    not move upward
+  - on this stack, the new best point is actually the smallest tested useful gamma:
+    - `gamma = 1`
+  - larger gamma still cuts target calls, but the extra draft work dominates earlier
+
+## 2026-03-21 Cudagraphs Config-Knob Sweep
+- Tested low-risk draft-side config variants under the `gamma=1` compiled `cudagraphs`
+  setup:
+  - baseline BF16:
+    - `outputs/benchmarks/benchmark_20260321_230609.json`
+  - draft FP16:
+    - `outputs/benchmarks/benchmark_20260321_230634.json`
+  - `compile_dynamic = false`:
+    - `outputs/benchmarks/benchmark_20260321_230659.json`
+  - `compile_fullgraph = true`:
+    - `outputs/benchmarks/benchmark_20260321_230718.json`
+- Directional result:
+  - all four variants stayed tightly clustered around:
+    - `2.44 s - 2.47 s`
+  - none produced a clear wall-clock win over the baseline
+- Interpretation:
+  - the next useful gains are unlikely to come from simple compile knob tuning alone
+
+## 2026-03-21 Batched Draft Replay After Rejection
+- Implemented a decoder optimization:
+  - for non-rewindable draft sessions, rejection recovery now replays
+    `accepted + correction` via one `append_tokens(...)` call
+    instead of one `append_token(...)` per replayed token
+- Added a toy regression test that locks in the lower draft-call accounting on that path.
+- Verification:
+  - `ruff check src/specdec tests` passed
+  - `pytest tests` passed with `34 passed`
+- New artifacts:
+  - benchmark:
+    - `outputs/benchmarks/benchmark_20260321_231032.json`
+  - profile:
+    - `outputs/profiles/profile_20260321_231118.json`
+- What changed structurally on the real `cudagraphs` `gamma=1` path:
+  - `hf.session.append_token`:
+    - `63 calls`
+    - `1524.7 ms`
+  - `hf.session.append_tokens`:
+    - `41 calls`
+    - `776.5 ms`
+  - `decoder.advance_draft_after_rejection`:
+    - `143.1 ms`
+- Interpretation:
+  - this is a real structural cleanup and it reduces rejection-path single-token replay
+- but it does not materially change end-to-end wall-clock on its own
+- the remaining dominant cost is still draft-side forward execution itself, not a large
+  hidden Python bookkeeping tax
+
+## 2026-03-22 Manual CUDA Graph Runner Spike
+- Added an experimental HF-native backend:
+  - `compile_backend: manual_cuda_graph`
+- Scope of this backend:
+  - draft-side only
+  - single-token append only
+  - CUDA only
+  - `StaticCache` only
+  - currently intended for the SmolLM2 draft path, not as a general Hugging Face
+    compiled-forward replacement
+- The first implementation-level correctness result is positive:
+  - direct CUDA probes on the SmolLM2 static-cache single-token append path matched eager
+    outputs exactly
+  - a real-model `run-config` smoke with
+    `configs/smollm2_pair_static_draft_manual_cuda_graph.example.yaml`
+    completed successfully
+- Important engineering findings from the spike:
+  - graph state must be bound to a specific `StaticCache` object
+  - replay must return fresh logits storage
+    because the captured graph reuses the same output buffer
+  - the backend should stay narrowly scoped to fresh full-attention static-cache
+    single-token append semantics
+- Two lifecycle bugs were found and fixed in the manual runner:
+  - the cached runner initially held a strong reference to `past_key_values`
+  - it also held the full captured `outputs` object, which indirectly retained
+    `past_key_values`
+  - after replacing those references with only the captured logits tensor, the
+    `WeakKeyDictionary` state table drops back to `0` entries after generation
+- Reliable direct-Python measurement on the current machine:
+  - calling `benchmark_transformers_config(...)` directly with the manual config gives:
+    - `target_only_wall_time_sec ~= 2.221`
+    - `speculative_wall_time_sec ~= 5.654`
+    - `target_model_calls = 36`
+  - the same direct benchmark entrypoint on the current mainline
+    `configs/smollm2_pair_static_draft_cudagraphs.example.yaml` gives:
+    - `target_only_wall_time_sec ~= 1.529`
+    - `speculative_wall_time_sec ~= 2.436`
+    - `target_model_calls = 26`
+- a direct `decoder.generate(...)` measurement on the same config gives:
+  - `wall_time_sec ~= 4.58 - 4.90`
+- Important measurement caveat:
+  - the `specdec.exe benchmark-config` CLI path produced obviously distorted
+    speculative timings in the hundreds of seconds on this native Windows setup
+  - this distortion was not reproduced when calling
+    `benchmark_transformers_config(...)` directly inside Python
+  - until that CLI-only discrepancy is explained, the reliable measurement path for
+    this spike is the direct Python benchmark function, not the console entrypoint
+- Final cleanup decision:
+  - the `manual_cuda_graph` backend has now been removed from the codebase
+  - the example config and test coverage for it were also deleted
+  - the generic
+    `torch.compile(..., backend='cudagraphs') + cudagraph_mark_step_begin()`
+    path remains the main validated HF-native route
+- Why this cleanup was made:
+  - even after the lifecycle fixes, the manual runner stayed slower than the current
+    best generic `cudagraphs` path on this machine
+  - it had a much narrower safety envelope and a higher maintenance cost
+  - keeping it in-tree no longer looked justified by the measured upside
+
+## 2026-03-22 Current Cudagraphs Hotspot Read-Back
+- Re-profiled the current maintained mainline:
+  - `configs/smollm2_pair_static_draft_cudagraphs.example.yaml`
+  - direct Python profile artifact:
+    - `outputs/profiles/profile_20260322_002755.json`
+- Current speculative profile summary on this path:
+  - `wall_time_sec ~= 2.475`
+  - `target_model_calls = 26`
+  - `draft_model_calls = 74`
+  - `hf.forward_causal_lm ~= 94.7%` of wall time
+  - `hf.session.append_token ~= 1.637 s`
+  - `hf.session.append_tokens ~= 0.683 s`
+  - `hf.session.fork ~= 0.075 s`
+- A fresh prefix-length microbenchmark on the same maintained path showed:
+  - steady-state draft compiled single-token append is almost flat from prefix
+    length `16 -> 128`
+  - draft append sits around `24 - 25 ms`
+  - target-only exact/full-forward next-token logits on the same prompt lengths sit
+    around `16 - 17.5 ms`
+- Updated interpretation:
+  - the current bottleneck is not mainly prefix-length scaling or `fork()` growth
+  - the dominant remaining issue is that the draft-side single-token decode kernel
+    path still has a high fixed cost on this HF-native stack
+  - the next useful optimization work should therefore focus on reducing draft
+    single-step decode overhead itself before chasing more cache-copy micro-optimizations
+
+## 2026-03-22 Thin Cudagraphs Decode-Step Wrapper Spike
+- Implemented a narrower optimization inside the existing maintained `cudagraphs`
+  backend instead of adding a new backend string:
+  - for eligible draft single-token static-cache appends, use a thinner compiled
+    `model.forward(...)` decode-step callable
+  - otherwise fall back to the existing generic
+    `model.get_compiled_call(...)(__call__)` path
+- Safety posture:
+  - no new user-facing backend option was added
+  - the thin path is optimization-only
+  - if the thin compiled callable fails at runtime, the wrapper disables that path
+    and falls back to the already validated generic `cudagraphs` path
+- Added regression coverage for:
+  - thin-path dispatch
+  - generic fallback when the thin path fails
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `36 passed`
+- Real artifacts after the change:
+  - benchmark:
+    - `outputs/benchmarks/benchmark_20260322_004850.json`
+  - profile:
+    - `outputs/profiles/profile_20260322_004959.json`
+- Measured effect on the maintained `cudagraphs` config:
+  - before direct Python benchmark:
+    - `speculative_wall_time_sec ~= 2.436`
+  - after thin wrapper:
+    - `speculative_wall_time_sec ~= 2.419`
+  - before direct profile:
+    - `wall_time_sec ~= 2.475`
+    - `hf.session.append_token ~= 1.637 s`
+    - `hf.session.append_tokens ~= 0.683 s`
+  - after direct profile:
+    - `wall_time_sec ~= 2.438`
+    - `hf.session.append_token ~= 1.606 s`
+    - `hf.session.append_tokens ~= 0.658 s`
+- Updated interpretation:
+  - this thinner decode-step path does appear directionally better
+  - but the gain is still modest, roughly in the low single-digit percent range
+  - the draft single-token fixed cost remains the dominant remaining bottleneck
+
+## 2026-03-22 Phase-Level HF Append Profiling
+- Added finer-grained profiling inside the maintained HF adapter path:
+  - `append_token(...)` now exposes prepare / cache-position / forward / commit phases
+  - `append_tokens(...)` now exposes normalize / prepare / cache-position /
+    forward / materialize-logits / commit phases
+  - `forward_causal_lm(...)` now exposes `build_kwargs` and `model_call`
+  - the maintained `cudagraphs` draft path now exposes thin-vs-generic dispatch
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `36 passed`
+- Reliable artifact:
+  - `outputs/profiles/profile_20260322_010253.json`
+- Direct findings from that profile:
+  - speculative wall time: `~2.495 s`
+  - `hf.cudagraphs_decode.thin_forward`:
+    - `66` calls
+    - `~1.619 s` total
+    - `~24.53 ms` per call
+  - `hf.cudagraphs_decode.generic_forward`:
+    - `7` calls
+    - `~0.207 s` total
+    - `~29.50 ms` per call
+  - `hf.session.append_token`:
+    - total `~1.651 s`
+    - of which `forward ~= 1.634 s`
+    - while `prepare + cache_position + commit ~= 14.4 ms` combined
+  - `hf.session.append_tokens`:
+    - total `~0.677 s`
+    - of which `forward ~= 0.670 s`
+    - while `prepare + cache_position + materialize_logits + commit ~= 5.9 ms`
+      combined
+  - `hf.forward_causal_lm.build_kwargs` is negligible:
+    - `~0.24 ms` total across all `100` calls
+- Strong new conclusion:
+  - the remaining wall-clock problem is not mainly Python-side glue
+  - it is mainly the draft single-token compiled decode path itself
+- Additional inference from nested self-time:
+  - `hf.forward_causal_lm.model_call` self time is `~0.522 s`
+  - because compiled draft calls contribute nested child blocks there, that self-time
+    is primarily the remaining un-nested target-side / bootstrap model-call work
+  - this is an inference from the nesting structure, not a separately isolated
+    target-only measurement
+
+## 2026-03-22 Loop-Free Draft Decode Runtime Probe
+- Added a new runtime microbenchmark probe path:
+  - `specdec probe-runtime-config`
+  - artifact family:
+    - `outputs/probes/decode_runtime_probe_*.json`
+- Goal of this probe:
+  - isolate fixed-prefix draft single-token decode cost from speculative loop control
+    flow
+  - compare eager vs compiled cached single-token runtime directly
+  - check whether `forward_causal_lm(...)` still adds meaningful overhead
+- Important engineering issue found on the first implementation:
+  - retaining direct compiled-forward GPU outputs during the timed loop caused
+    cudagraph pool-accounting / lifecycle errors
+  - the probe was fixed by separating timing from validation, moving validation
+    logits to CPU immediately, and wrapping the direct compiled-forward call in
+    `torch.inference_mode()`
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `40 passed`
+- Reliable artifact:
+  - `outputs/probes/decode_runtime_probe_20260322_012808.json`
+- Reliable draft-side measurements on
+  `configs/smollm2_pair_static_draft_cudagraphs.example.yaml`:
+  - `session_fork ~= 5.10 ms`
+  - `session_append_token_from_fork ~= 33.57 ms`
+  - `forward_causal_lm_cached_single_token_eager ~= 46.85 ms`
+  - `forward_causal_lm_cached_single_token_compiled ~= 26.46 ms`
+  - `compiled_forward_cached_single_token_direct ~= 26.92 ms`
+  - all validation samples matched the reference path exactly:
+    - max abs diff `0.0`
+    - top-1 match `4/4`
+- Strong new conclusion:
+  - compile is materially helping on this path:
+    - eager vs compiled cached single-token forward gap is about `20.4 ms`
+  - `forward_causal_lm(...)` is not the remaining problem:
+    - compiled wrapper vs direct compiled-forward gap is only about `0.47 ms`
+  - therefore most of the remaining `~26 - 27 ms` draft single-token cost is already
+    inside the compiled runtime path itself
+
+## 2026-03-22 Deferred Final Proposal Append
+- Implemented a workflow-level draft optimization in
+  `SpeculativeDecoder._propose(...)`:
+  - the last proposed draft token is no longer appended immediately
+  - that append is only materialized later if the whole proposal chunk is accepted
+    and generation continues
+  - the proposal loop now also stops immediately when the draft proposes EOS
+- Why this is safe:
+  - on rejected rounds, the final proposed token is never committed, so its append
+    was wasted work
+  - on fully accepted rounds that keep going, the append is still performed later
+  - on budget-tail or EOS-ending rounds, that final append is unnecessary entirely
+- Added regression coverage for:
+  - skipping the unnecessary trailing draft append at the generation budget tail
+  - stopping proposal immediately when the draft proposes EOS
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `42 passed`
+- Reliable artifacts:
+  - benchmark:
+    - `outputs/benchmarks/benchmark_20260322_014239.json`
+  - profile:
+    - `outputs/profiles/profile_20260322_014257.json`
+- Direct measured effect:
+  - `draft_model_calls` dropped:
+    - `74 -> 66`
+  - `hf.session.append_token` call count dropped:
+    - `66 -> 58`
+  - `hf.session.append_token` total profile time dropped:
+    - `~1.606 s -> ~1.530 s`
+  - `hf.cudagraphs_decode.thin_forward` total profile time dropped:
+    - `~1.619 s -> ~1.499 s`
+- Important caveat:
+  - the end-to-end benchmark batch for this round was taken under a slower machine
+    state overall
+  - the same batch also had a slower `target-only` baseline than earlier reference
+    runs
+  - so the cleanest trustworthy conclusion is the drop in draft work and draft hotspot
+    time, not a strong wall-clock claim yet
+
+## 2026-03-22 Batched Greedy Draft Catch-Up Mainline
+- Continued the same optimization line on the greedy cached-batched mainline:
+  - the last proposal-token append stays deferred
+  - when an all-accepted round continues, draft catch-up now uses one batched
+    `append_tokens([last_proposed, extra])`
+  - when the emitted extra token already ends generation, draft catch-up is skipped
+    entirely
+- Added regression tests covering:
+  - budget-tail skip of draft catch-up
+  - proposal stop on draft EOS
+  - one-call batched draft catch-up on continuing all-accepted rounds
+  - zero catch-up when the extra token fills the remaining budget
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `45 passed`
+- Reliable artifacts:
+  - benchmark:
+    - `outputs/benchmarks/benchmark_20260322_020033.json`
+  - profile:
+    - `outputs/profiles/profile_20260322_020048.json`
+- Fresh direct benchmark result on the maintained SmolLM2 `cudagraphs` config:
+  - `target_only ~= 1.963 s`
+  - `speculative ~= 1.854 s`
+  - correctness still holds:
+    - token ids match
+    - generated text match
+    - full text match
+  - `draft_model_calls ~= 49`
+  - `target_model_calls = 26`
+- Fresh direct profile result:
+  - `hf.session.append_token`:
+    - `24` calls
+    - `~0.614 s`
+  - `hf.cudagraphs_decode.thin_forward`:
+    - `24` calls
+    - `~0.606 s`
+  - `hf.session.append_tokens`:
+    - `49` calls
+    - `~1.155 s`
+- Strong new conclusion:
+  - the optimization strategy is now visibly working end-to-end on at least one clean
+    maintained-mainline benchmark batch
+  - the draft hotspot has shifted:
+    - much less work remains in draft single-token decode
+    - more of the remaining draft cost now sits in batched draft append work
+
+## 2026-03-22 Draft Single-Token Runtime Probe
+- Used the existing runtime probe path to isolate the fixed-prefix draft single-token
+  decode path below the speculative control loop.
+- Also hardened that probe so it remains trustworthy on the maintained
+  `cudagraphs` path:
+  - direct compiled-forward validation now runs inside `torch.inference_mode()`
+  - direct compiled validation outputs are collected separately from the timed loop
+    to avoid holding graph-pool tensors alive across many timed iterations
+  - runtime probe JSON/CLI output now records the actual validation sample count
+    instead of implying it always equals `measure_iterations`
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `40 passed`
+- Reliable artifacts:
+  - main runtime probe:
+    - `outputs/probes/decode_runtime_probe_20260322_012510.json`
+  - short confirmation rerun after the sample-count display fix:
+    - `outputs/probes/decode_runtime_probe_20260322_012706.json`
+- Key direct measurements from the main runtime probe:
+  - `session_fork ~= 5.675 ms`
+  - `session_append_token_from_fork ~= 32.611 ms`
+  - implied fixed-prefix append cost after subtracting fork:
+    - `~26.936 ms`
+  - `forward_causal_lm_cached_single_token_eager ~= 43.539 ms`
+  - `forward_causal_lm_cached_single_token_compiled ~= 26.344 ms`
+  - `compiled_forward_cached_single_token_direct ~= 26.384 ms`
+  - direct compiled vs compiled-through-`forward_causal_lm(...)` delta:
+    - only `~0.040 ms`
+- All decode kernels matched the realistic reference append exactly on this run:
+  - max abs diff vs reference:
+    - `0.0`
+  - argmax match ratio:
+    - `1.0`
+- Strong new conclusion:
+  - the remaining draft single-token hotspot is not hiding inside
+    `forward_causal_lm(...)`
+  - it is not meaningfully reduced further by bypassing `forward_causal_lm(...)`
+    and calling the compiled wrapper directly
+  - after subtracting fork cost, realistic fixed-prefix `append_token(...)`
+    and direct compiled cached forward are already nearly the same bucket
+
+## 2026-03-22 Batched Runtime Probe
+- Extended `specdec probe-runtime-config` so the maintained runtime probe now also
+  measures multi-token chunk kernels, not just single-token decode.
+- New multi-token probe coverage includes:
+  - `session_append_token_sequence_from_fork`
+  - `session_append_tokens_from_fork`
+  - `forward_causal_lm_cached_multi_token_eager`
+  - `forward_causal_lm_cached_multi_token_compiled`
+  - `compiled_forward_cached_multi_token_direct`
+- Probe output now records:
+  - `comparison_position_count_vs_reference`
+  - so multi-token top-1 match is interpreted over token positions, not only over
+    validation samples
+- Two real probe bugs were found and fixed while adding the batched path:
+  - the first multi-token reference tensor was still on GPU while validation outputs
+    had already been moved to CPU
+  - sequential single-token validation was retaining graph-pooled output references
+    across repeated compiled decode steps, so later steps overwrote earlier validation
+    rows
+- Resolution for the second issue:
+  - keep timed measurement unchanged
+  - but during validation, materialize each per-step single-token row immediately
+    before moving on to the next compiled decode step
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `46 passed`
+- Reliable artifact:
+  - `outputs/probes/decode_runtime_probe_20260322_022224.json`
+- Key draft-side measurements at:
+  - `prefix_token_count = 16`
+  - `chunk_token_count = 4`
+  - `warmup_iterations = 6`
+  - `measure_iterations = 24`
+- Direct results:
+  - `session_fork ~= 5.54 ms`
+  - `session_append_token_from_fork ~= 33.93 ms`
+  - `session_append_token_sequence_from_fork ~= 115.12 ms`
+  - `session_append_tokens_from_fork ~= 34.36 ms`
+  - `forward_causal_lm_cached_multi_token_eager ~= 49.31 ms`
+  - `forward_causal_lm_cached_multi_token_compiled ~= 27.34 ms`
+  - `compiled_forward_cached_multi_token_direct ~= 27.15 ms`
+- Correctness read-back:
+  - the sequential four-step single-token path does not match the batched path exactly
+    numerically:
+    - max abs diff `~= 0.5`
+  - but on this maintained SmolLM2 greedy path, row-wise top-1 still matched:
+    - `16/16`
+  - the batched session path and direct multi-token cached forward paths matched the
+    batched reference exactly:
+    - max abs diff `= 0.0`
+    - top-1 match `= 16/16`
+- Strong new conclusion:
+  - one four-token `append_tokens(...)` call is almost as cheap as one single-token
+    `append_token(...)` call from a fresh fork on this runtime:
+    - `34.36 ms` vs `33.93 ms`
+  - and it is dramatically cheaper than four sequential single-token draft appends:
+    - `34.36 ms` vs `115.12 ms`
+  - therefore the remaining `hf.session.append_tokens` hotspot is not evidence that
+    batched draft work is intrinsically bad
+  - instead, batched work is already the efficient shape on this stack, and the next
+    questions become:
+    - how often we invoke it
+    - which caller categories invoke it most
+    - and whether some of those invocations can be reduced or reshaped
+
+## 2026-03-22 Caller-Split Batched Append Profile
+- Added caller-level profile blocks around the three main batched append call sites in
+  `SpeculativeDecoder`:
+  - `decoder.target_cached_batched_verify_call`
+  - `decoder.draft_all_accepted_catchup_batched_call`
+  - `decoder.draft_rejection_replay_batched_call`
+- Why this was added:
+  - `hf.session.append_tokens` had become the main aggregate hotspot
+  - but we still needed to know how much of that time belonged to:
+    - target verify
+    - draft all-accepted catch-up
+    - rejection replay
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `46 passed`
+- Reliable artifact:
+  - `outputs/profiles/profile_20260322_022451.json`
+- Key speculative profile results on the maintained config:
+  - total wall time:
+    - `~2.692 s`
+  - `hf.session.append_tokens`:
+    - `49` calls
+    - `~1.737 s`
+  - split by caller:
+    - `decoder.target_cached_batched_verify_call`
+      - `25` calls
+      - `~0.999 s`
+    - `decoder.draft_all_accepted_catchup_batched_call`
+      - `17` calls
+      - `~0.472 s`
+    - `decoder.draft_rejection_replay_batched_call`
+      - `7` calls
+      - `~0.266 s`
+- Interpretation:
+  - the largest batched bucket is now target cached-batched verify
+  - the second-largest batched bucket is all-accepted draft catch-up
+  - rejection replay still matters, but it is now clearly the smallest of the three
+    batched categories
+- Updated optimization reading:
+  - we should not spend the next round shaving `append_tokens(...)` Python glue
+  - the better next levers are:
+    - reduce target verify invocations or the average chunk shape it verifies
+    - reduce how often all-accepted rounds need an explicit draft catch-up
+    - continue to keep work in the batched/compiled shape whenever possible
+
+## 2026-03-22 General Optimization Directions Snapshot
+- A parallel subagent review was used to step back from the immediate SmolLM2 hotspot
+  and list the most general optimization levers that still look promising on the
+  HF-native speculative path.
+- The most relevant categories, in rough priority order, are:
+  1. Reduce total draft work adaptively
+     - not just `target_model_calls`
+     - especially proposal length / early-stop policy under fixed correctness semantics
+  2. Keep execution on stable batched / compiled kernel shapes
+     - avoid switching back to less favorable cached-append or rebuild paths across rounds
+  3. Continue specialized work on the hottest draft single-token decode path
+     - because speculative success still depends heavily on fixed per-step draft latency
+  4. Revisit session / cache ownership design at a structural level
+     - e.g. lower-cost fork / rewind / branch-state management
+     - especially if longer prompts or larger models become a bigger focus
+  5. Keep more logits / verify work on-device when semantics allow
+     - with greedy and sampling treated as separate safety envelopes
+  6. Evaluate draft models not only by size but by acceptance quality versus target
+     - because “smaller draft” and “better speculative speedup” are not equivalent
+  7. Treat probes / benchmark methodology / capability discovery as part of the
+     optimization surface itself
+     - because this code path is highly sensitive to backend- and model-specific behavior
+- Practical implication for the current maintained mainline:
+  - the strongest near-term directions are still:
+    - reduce total draft-side work
+    - keep work in stable batched/compiled shapes
+    - and only then consider heavier cache-architecture changes
+
+## 2026-03-22 Adaptive Gamma Experiment And Multi-Token Runtime Hardening
+- Added opt-in adaptive gamma controls to `DecodeConfig`:
+  - `adaptive_gamma_min`
+  - `adaptive_gamma_max`
+- Current semantics:
+  - `gamma` remains the initial proposal length
+  - if adaptive bounds are set, the greedy speculative loop:
+    - increases proposal length by `+1` after an all-accepted continuing round
+    - resets the next round length to `accepted_count + 1` after a rejection
+    - always keeps that length inside `[adaptive_gamma_min, adaptive_gamma_max]`
+- Verification:
+  - `ruff check src tests` passed
+  - `pytest` passed with `52 passed`
+- Toy-path result:
+  - on a longer deterministic all-accepted toy path, adaptive gamma does reduce
+    target rounds while preserving exact output
+- Important runtime issue found while testing adaptive gamma on the real SmolLM2 path:
+  - the maintained `cudagraphs` generic multi-token compiled wrapper was not robust to
+    varying batched token counts
+  - under adaptive gamma, switching chunk lengths such as `2 -> 3` could raise a
+    cudagraph input-copy shape mismatch
+- Engineering resolution:
+  - kept the existing single-token thin `cudagraphs` path
+  - added a new per-token-count multi-token thin `cudagraphs` path that is built lazily
+    and cached by `token_count`
+  - added an eager fallback if both:
+    - the specialized multi-token path fails
+    - and the generic compiled wrapper also fails
+- New coverage was added for:
+  - multi-token thin-path dispatch
+  - multi-token fallback to eager on generic-wrapper failure
+- Shared-model adaptive-gamma comparison on the maintained SmolLM2 path gave:
+  - `target_only`
+    - `~1.754 s`
+  - fixed `gamma=2`
+    - `~2.043 s`
+    - `target_calls = 26`
+    - `draft_calls = 49`
+  - adaptive `gamma=2`, bounds `[1, 3]`
+    - `~2.210 s`
+    - `target_calls = 25`
+    - `draft_calls = 56`
+  - adaptive `gamma=2`, bounds `[1, 4]`
+    - `~2.116 s`
+    - `target_calls = 18`
+    - `draft_calls = 58`
+  - adaptive `gamma=1`, bounds `[1, 4]`
+    - `~2.066 s`
+    - `target_calls = 18`
+    - `draft_calls = 57`
+- Strong read-back:
+  - adaptive gamma *does* reduce target verify frequency materially
+  - but on the current HF-native SmolLM2 stack, the extra draft work more than offsets
+    that savings
+  - so adaptive gamma should stay:
+    - opt-in
+    - experimental
+    - not the default maintained setting
+- The runtime hardening itself is still worth keeping.
+- Fresh fixed-mainline benchmark artifact after the multi-token runtime change:
+  - `outputs/benchmarks/benchmark_20260322_024654.json`
+- Fresh fixed-mainline profile artifact:
+  - `outputs/profiles/profile_20260322_024824.json`
+- Current fixed-mainline benchmark result:
+  - `target_only ~= 1.813 s`
+  - `speculative ~= 2.095 s`
+  - correctness still exact
+- Fresh profile signal:
+  - `hf.cudagraphs_decode.multi_token_forward`
+    - `24` calls
+    - `~677 ms`
+  - `hf.cudagraphs_decode.thin_forward`
+    - `24` calls
+    - `~621 ms`
+  - `hf.forward_causal_lm.model_call`
+    - `27` calls
+    - `~649 ms`
+  - total speculative profile wall time:
+    - `~2.132 s`
+- Interpretation of that profile:
+  - the old draft batched `generic_forward` bucket has effectively been replaced by the
+    new specialized multi-token thin path
+  - this is a meaningful runtime improvement on the fixed mainline
+  - but it still has not been enough to make speculative beat target-only reliably on
+    the current machine/runtime state
+
+## Session: 2026-03-22 Target Cached-Batched Verify Runtime Follow-Up
+
+- Goal of this round:
+  - prioritize reducing the single-call runtime of
+    `decoder.target_cached_batched_verify_call`
+- First, the target backend options were compared directly with the target-only
+  runtime probe on the maintained SmolLM2 setup.
+- Reliable probe artifacts:
+  - `outputs/probes/target_verify_runtime_compare/decode_runtime_probe_20260322_032834.json`
+  - `outputs/probes/target_verify_runtime_compare/decode_runtime_probe_20260322_032846.json`
+  - `outputs/probes/target_verify_runtime_compare/decode_runtime_probe_20260322_032927.json`
+- Probe result at fixed prefix length `16`, cached chunk length `4`:
+  - target `dynamic`
+    - `session_append_tokens_from_fork ~= 28.72 ms`
+  - target `static` eager
+    - `session_append_tokens_from_fork ~= 39.92 ms`
+    - `forward_causal_lm_cached_multi_token_eager ~= 33.46 ms`
+  - target `static + compile(cudagraphs)`
+    - `session_append_tokens_from_fork ~= 60.07 ms`
+    - `forward_causal_lm_cached_multi_token_compiled ~= 53.73 ms`
+    - `compiled_forward_cached_multi_token_direct ~= 52.94 ms`
+- Strong conclusion from that comparison:
+  - on the current HF-native SmolLM2 stack, the maintained dynamic target path is
+    still the best simple target-verify backend
+  - promoting the target to `static + compile(cudagraphs)` is currently a regression,
+    not an optimization
+- Additional runtime inspection:
+  - the loaded target model is already on `config._attn_implementation = "sdpa"`
+  - so there is no hidden easy win from switching the current SmolLM2 path onto SDPA;
+    it is already there
+- A lower-intrusion optimization spike then tested multi-token `logits_to_keep` on the
+  target eager path.
+- Ad-hoc direct target-model cached forward measurement on a fixed `4`-token chunk:
+  - `logits_to_keep = None`
+    - `~29.56 ms`
+  - `logits_to_keep = 4`
+    - `~23.51 ms`
+- Engineering change kept from that spike:
+  - `forward_causal_lm(...)` now passes
+    - `logits_to_keep = 1` for single-token `keep_last_only`
+    - `logits_to_keep = input_ids.shape[1]` for multi-token forwards when the model
+      supports that kwarg
+  - the static `cudagraphs` multi-token thin path was updated so this extra kwarg does
+    not disable the specialized fast path
+- Verification after that code change:
+  - `ruff check src tests`
+    - pass
+  - `pytest`
+    - pass (`53 passed`)
+- Fresh maintained-mainline artifacts after the `logits_to_keep` change:
+  - benchmark:
+    - `outputs/benchmarks/benchmark_20260322_033106.json`
+  - speculative profile:
+    - `outputs/profiles/profile_20260322_033055.json`
+- Fresh benchmark result:
+  - `target_only ~= 2.461 s`
+  - `speculative ~= 2.337 s`
+  - correctness remained exact
+  - measured speedup vs target-only:
+    - `~1.053x`
+- Fresh profile read-back:
+  - `decoder.target_cached_batched_verify_call`
+    - `25` calls
+    - `~1.026 s`
+    - `~41.06 ms / call`
+  - `hf.session.append_tokens.materialize_logits`
+    - still only `~3.37 ms` total across `49` calls
+  - `hf.forward_causal_lm.model_call`
+    - still the main target-side cost bucket
+- Current interpretation:
+  - the `logits_to_keep=token_count` change is worth keeping because it is small,
+    correctness-preserving, and pushes the raw target eager multi-token forward in the
+    right direction
+  - however, the full speculative caller bucket is still dominated by the target model
+    forward itself; the gain is not yet large enough to clearly collapse
+    `target_cached_batched_verify_call`
+  - the practical next step for target-side work should not be another
+    `static + compiled target` attempt on this stack
+  - instead, the next deeper target-side questions are:
+    - can we further shrink the actual target model forward cost on the maintained
+      dynamic path
+    - or can we reduce how often the target verify bucket is invoked without growing
+      draft cost too much
+
+## Session: 2026-03-22 Dynamic Target Forward Breakdown And Gamma Re-Sweep
+
+- Goal of this round:
+  - dig one layer deeper into the maintained dynamic target verify path itself
+  - and re-check whether lowering target verify frequency still loses once draft-side
+    cost is accounted for carefully
+- Engineering changes added in this round:
+  - finer wrapper-level timing inside `src/specdec/adapters/hf.py`
+    - `hf.prepare_input_ids.normalize`
+    - `hf.prepare_input_ids.tensor_alloc`
+    - `hf.forward_causal_lm.build_kwargs.base`
+    - `hf.forward_causal_lm.build_kwargs.logits_to_keep`
+    - `hf.session.append_tokens.materialize_logits.slice_detach`
+    - `hf.session.append_tokens.materialize_logits.unbind_rows`
+  - a new target-side breakdown probe in `src/specdec/probing.py`
+    - wrapper-level profile for one realistic dynamic target `append_tokens(...)` call
+    - plus per-module timing inside the target forward body
+  - a new CLI entrypoint:
+    - `probe-target-verify-breakdown-config`
+- Verification after the code change:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`56 passed`)
+- Reliable target breakdown artifact:
+  - `outputs/probes/target_verify_forward_breakdown_probe_20260322_044615.json`
+- Real probe configuration used:
+  - target: `HuggingFaceTB/SmolLM2-1.7B`
+  - cache path:
+    - `dynamic`
+  - prefix length:
+    - `64`
+  - cached verify chunk:
+    - `4`
+  - warmup:
+    - `1`
+  - measured module iterations:
+    - `3`
+- Strong wrapper-level read-back from that probe:
+  - one realistic dynamic target `append_tokens(...)` call:
+    - `~77.15 ms`
+  - nested `hf.forward_causal_lm.model_call`:
+    - `~76.73 ms`
+    - `~99.42%` of wrapper wall time
+  - `hf.prepare_input_ids.tensor_alloc`:
+    - `~0.061 ms`
+  - `hf.session.append_tokens.materialize_logits.slice_detach`:
+    - `~0.035 ms`
+  - `hf.session.append_tokens.materialize_logits.unbind_rows`:
+    - `~0.076 ms`
+  - conclusion:
+    - repo-owned wrapper work is now clearly sub-millisecond noise on this target path
+    - the maintained dynamic target verify problem is overwhelmingly the model forward
+      itself
+- Strong forward-body read-back from the per-module timing:
+  - aggregated module shares:
+    - `decoder_layers_total`
+      - `~92.81 ms`
+      - `~97.17%` of measured module time
+    - `lm_head`
+      - `~1.62 ms`
+      - `~1.70%`
+    - `norm`
+      - `~0.83 ms`
+      - `~0.87%`
+    - `embed_tokens`
+      - `~0.25 ms`
+      - `~0.27%`
+  - interpretation:
+    - the real target-side body cost is almost entirely in the decoder layers
+    - `lm_head`, embedding, and post-layer norm are not meaningful optimization
+      levers on this current stack
+  - note:
+    - the module-timing totals are larger than the end-to-end wrapper wall time
+      because the diagnostic hooks synchronize around each module boundary; the
+      per-module split is for attribution, not for replacing the benchmark/runtime
+      number
+- Reliable verify-frequency comparison artifact:
+  - `outputs/benchmarks/benchmark_gamma_sweep_20260322_044909.json`
+- Gamma sweep setup:
+  - maintained SmolLM2 mainline config
+  - `gamma in {1, 2, 3, 4}`
+  - shared-process interleaved measurement
+  - warmup:
+    - `1`
+  - repeats:
+    - `3`
+- Gamma sweep result:
+  - `target_only`
+    - `~1.850 s`
+    - `64` target calls
+  - `gamma=1`
+    - `~2.071 s`
+    - `36` target calls
+    - `35` draft calls
+  - `gamma=2`
+    - `~2.114 s`
+    - `26` target calls
+    - `49` draft calls
+  - `gamma=3`
+    - `~2.259 s`
+    - `21` target calls
+    - `60` draft calls
+  - `gamma=4`
+    - `~2.290 s`
+    - `17` target calls
+    - `64` draft calls
+- Strong read-back from that sweep:
+  - raising `gamma` still reduces target verify frequency exactly as expected
+  - but on the current maintained stack the saved target calls are eaten back by
+    draft-side growth almost immediately
+  - among the speculative candidates, `gamma=1` is now the best wall-clock point in
+    this sweep
+  - however, even that best speculative point is still slower than the exact
+    target-only baseline
+- Current interpretation:
+  - if we stay on the same draft/target/runtime pair, “just reduce verify frequency”
+    is no longer a strong enough optimization story by itself
+  - the next useful performance work should either:
+    - reduce draft-side cost per saved target call
+    - or change the runtime/backend assumptions behind the draft and target forwards
+  - on the target side specifically, further wins are much more likely to come from
+    changing the decoder-layer runtime than from shaving wrapper or output
+    materialization overhead
+
+## 2026-03-22 Draft Path Breakdown And Verify-Tradeoff Addendum
+
+- The draft path now has a peer-level breakdown to match the target-side deep dive.
+- New reusable engineering pieces:
+  - `src/specdec/forward_breakdown.py`
+    - forward-module timing recorder
+    - label-aware recorder for splitting module time by decoder operation label
+    - helper utilities for resolving decoder-layer / lm-head / embedding targets
+  - `src/specdec/probing.py`
+    - generic `probe_hf_session_forward_breakdown(...)`
+    - `SessionForwardBreakdownProbeResult`
+  - `src/specdec/decoder.py`
+    - draft operation labels:
+      - `draft.proposal_append_token`
+      - `draft.rejection_replay_append_tokens`
+      - `draft.rejection_recovery_append_token`
+      - `draft.all_accepted_catchup_append_tokens`
+      - `draft.all_accepted_catchup_append_token`
+  - `src/specdec/benchmarking.py`
+    - `analyze_transformers_draft_verify_tradeoff_config(...)`
+  - `src/specdec/cli.py`
+    - `analyze-draft-verify-tradeoff-config`
+- Important implementation constraint discovered in this round:
+  - the maintained draft runtime uses `torch.compile(..., backend="cudagraphs")`
+  - on that compiled path, Python module hooks do not provide usable decoder-layer
+    attribution
+  - direct hook-based measurement on the real compiled draft path therefore cannot be
+    trusted as a source of per-layer timing
+- Engineering decision taken:
+  - keep the real compiled mainline run for:
+    - wall-clock
+    - target verify counts
+    - draft call counts
+    - acceptance behavior
+  - estimate draft decoder-layer structure using a shadow eager draft model with:
+    - same weights
+    - same cache path
+    - `compile_enabled = false`
+  - interpretation:
+    - run-level counts remain real
+    - only the decoder-layer attribution is estimated
+- Reliable artifact:
+  - `outputs/analyses/draft_verify_tradeoff_analysis_20260322_052718.json`
+- Embedded benchmark artifact:
+  - `outputs/analyses/benchmarks/benchmark_gamma_sweep_20260322_052651.json`
+- Maintained stack used:
+  - draft:
+    - `HuggingFaceTB/SmolLM2-135M`
+  - target:
+    - `HuggingFaceTB/SmolLM2-1.7B`
+  - draft cache:
+    - `static`
+  - target verify mode:
+    - `cached_batched`
+  - draft compile:
+    - enabled
+    - backend `cudagraphs`
+- Reliable combined result:
+  - `target_only`
+    - `~1.548 s`
+  - `gamma=1`
+    - `~1.736 s`
+    - `35` target verify calls
+    - `35` draft calls
+    - estimated draft decoder-layer time:
+      - `~45.046 ms`
+  - `gamma=2`
+    - `~1.846 s`
+    - `25` target verify calls
+    - `49` draft calls
+    - estimated draft decoder-layer time:
+      - `~62.193 ms`
+  - `gamma=3`
+    - `~2.029 s`
+    - `20` target verify calls
+    - `60` draft calls
+    - estimated draft decoder-layer time:
+      - `~76.147 ms`
+  - `gamma=4`
+    - `~2.048 s`
+    - `16` target verify calls
+    - `64` draft calls
+    - estimated draft decoder-layer time:
+      - `~81.149 ms`
+- Draft decoder-layer attribution by operation label:
+  - `gamma=1`
+    - proposal:
+      - `0.000 ms`
+    - catch-up:
+      - `36.828 ms`
+    - replay / recovery:
+      - `8.218 ms`
+  - `gamma=2`
+    - proposal:
+      - `30.517 ms`
+    - catch-up:
+      - `22.360 ms`
+    - replay / recovery:
+      - `9.316 ms`
+  - `gamma=3`
+    - proposal:
+      - `50.862 ms`
+    - catch-up:
+      - `14.468 ms`
+    - replay / recovery:
+      - `10.817 ms`
+  - `gamma=4`
+    - proposal:
+      - `61.034 ms`
+    - catch-up:
+      - `10.522 ms`
+    - replay / recovery:
+      - `9.592 ms`
+- Per saved target verify versus `gamma=1` baseline:
+  - `gamma=2`
+    - saved target verify calls:
+      - `10`
+    - extra draft decoder-layer time:
+      - `17.147 ms`
+    - cost per saved verify:
+      - `1.715 ms`
+  - `gamma=3`
+    - saved target verify calls:
+      - `15`
+    - extra draft decoder-layer time:
+      - `31.101 ms`
+    - cost per saved verify:
+      - `2.073 ms`
+  - `gamma=4`
+    - saved target verify calls:
+      - `19`
+    - extra draft decoder-layer time:
+      - `36.103 ms`
+    - cost per saved verify:
+      - `1.900 ms`
+- Strong interpretation:
+  - reducing target verify frequency is mechanically working
+  - but the dominant growth term on the draft side is proposal single-token
+    decoder-layer time
+  - catch-up cost falls as `gamma` rises
+  - replay cost stays non-trivial but is not the main reason the curve worsens
+  - on the current maintained HF-native stack, the next optimization target should be
+    reducing proposal-path draft cost rather than only pushing `gamma` higher
+
+## 2026-03-22 Greedy Proposal Confidence Early-Stop
+
+- Confirmed from the historical record:
+  - proposal single-token *cost per call* has already been optimized deeply on the
+    HF-native draft path
+  - proposal single-token *call-count reduction* had been attempted before, but mainly
+    via:
+    - deferred final proposal append
+    - EOS proposal early stop
+    - batched greedy draft catch-up
+- New low-risk heuristic implemented:
+  - `decode.proposal_confidence_threshold`
+  - greedy-only
+  - if the draft top-1 probability for the current proposal step falls below the
+    threshold, the decoder ends the current proposal round early instead of continuing
+    the lookahead chunk
+- Implementation scope:
+  - `src/specdec/config.py`
+  - `src/specdec/decoder.py`
+  - `configs/smollm2_pair_static_draft_cudagraphs.example.yaml`
+- Safety/correctness choice:
+  - do not touch verify / correction semantics
+  - keep the heuristic strictly inside the draft proposal policy
+- Important engineering bug found during implementation:
+  - the first version computed greedy top-1 probability on every proposal step even
+    when the heuristic was disabled
+  - that polluted normal benchmark wall-clock badly
+  - fix:
+    - only compute greedy top-1 probability when either:
+      - `proposal_confidence_threshold` is enabled
+      - or trace collection is explicitly requested
+- Verification after the code change:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`65 passed`)
+- Formal benchmark artifacts:
+  - baseline maintained config:
+    - `outputs/benchmarks/benchmark_20260322_060756.json`
+  - heuristic config:
+    - `gamma = 2`
+    - `proposal_confidence_threshold = 0.2`
+    - artifact:
+      - `outputs/benchmarks/benchmark_20260322_060629.json`
+- Formal benchmark read-back:
+  - baseline maintained config:
+    - target-only:
+      - `~1.700 s`
+    - speculative:
+      - `~1.985 s`
+      - `draft_calls = 49`
+      - `target_calls = 26`
+  - heuristic config (`gamma=2`, threshold `0.2`):
+    - target-only:
+      - `~1.696 s`
+    - speculative:
+      - `~1.859 s`
+      - `draft_calls = 44`
+      - `target_calls = 28`
+- Additional same-process steady-state exploration on the maintained SmolLM2 path:
+  - `gamma=4`, threshold sweep:
+    - `None`
+      - `~2.268 s`
+      - `proposal_append_calls = 48`
+      - `draft_calls = 64`
+      - `target_calls = 17`
+    - `0.08`
+      - `~2.244 s`
+      - `proposal_append_calls = 42`
+    - `0.12`
+      - `~2.237 s`
+      - `proposal_append_calls = 38`
+    - `0.20`
+      - `~2.109 s`
+      - `proposal_append_calls = 28`
+      - `draft_calls = 50`
+      - `target_calls = 23`
+  - `gamma=2`, threshold sweep:
+    - `None`
+      - `~1.905 s`
+      - `proposal_append_calls = 24`
+    - `0.12`
+      - `~1.905 s`
+      - `proposal_append_calls = 22`
+    - `0.20`
+      - `~1.809 s`
+      - `proposal_append_calls = 17`
+      - `draft_calls = 44`
+      - `target_calls = 28`
+- Strong interpretation:
+  - reducing proposal single-token call count *does* help on the current stack
+  - the heuristic is directionally correct:
+    - higher threshold
+      - fewer proposal append calls
+      - fewer draft calls
+      - lower speculative wall-clock
+  - but the current tested setting still does not clearly beat target-only
+  - the most promising tested point so far is:
+    - `gamma=2`
+    - `proposal_confidence_threshold=0.2`
+  - this suggests the next useful optimization question is no longer:
+    - "can proposal call-count reduction help at all?"
+  - it is now:
+    - how to reduce proposal call count further without pushing target verify frequency
+      up too much
+
+## 2026-03-22 Logit-Gap Heuristic Replacement
+
+- The earlier greedy proposal early-stop experiment used:
+  - `proposal_confidence_threshold`
+  - based on top-1 probability
+- That version was useful as a proof of direction, but it still required a
+  `logsumexp`-style normalization path when the heuristic was enabled.
+- The maintained heuristic has now been switched to:
+  - `proposal_logit_gap_threshold`
+  - based on `top1_logit - top2_logit`
+- Why this replacement is attractive:
+  - it avoids using log-normalization in the heuristic decision itself
+  - it keeps the proposal-stop decision inside a cheaper logit-space signal
+  - it preserves the same correctness boundary:
+    - only proposal policy changes
+    - verify / correction semantics do not change
+- Implementation scope:
+  - `src/specdec/config.py`
+  - `src/specdec/decoder.py`
+  - `src/specdec/benchmarking.py`
+  - `configs/smollm2_pair_static_draft_cudagraphs.example.yaml`
+- The greedy trace path still computes true top-1 probabilities when traces are
+  explicitly collected, because that is diagnostic-only work.
+- Verification after the switch:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`65 passed`)
+- Formal benchmark artifact for the current logit-gap heuristic:
+  - `outputs/benchmarks/benchmark_20260322_062420.json`
+- Formal benchmark read-back:
+  - config:
+    - `gamma = 2`
+    - `proposal_logit_gap_threshold = 1.0`
+  - target-only:
+    - `~2.955 s`
+  - speculative:
+    - `~3.054 s`
+    - `draft_calls = 41`
+    - `target_calls = 29`
+  - correctness:
+    - exact
+- Important exploratory same-process read-back:
+  - `gamma = 2`
+    - threshold `None`
+      - `wall ~= 1.851 s`
+      - `draft_calls = 49`
+      - `target_calls = 26`
+      - `proposal_append_calls = 24`
+    - threshold `1.0`
+      - `wall ~= 1.661 s`
+      - `draft_calls = 41`
+      - `target_calls = 29`
+      - `proposal_append_calls = 13`
+- Gap-distribution probe signal from one real SmolLM2 draft run:
+  - min gap:
+    - `0.0`
+  - mean gap:
+    - `~1.399`
+  - max gap:
+    - `5.75`
+  - many observed gaps cluster on small discrete values such as:
+    - `0.125`
+    - `0.25`
+- Important interpretation:
+  - the logit-gap heuristic can still reduce proposal append count materially
+  - but the heuristic itself is not free:
+    - it needs a top-2 extraction on every greedy proposal step when enabled
+  - small thresholds are especially weak on the current stack because:
+    - they do not shorten proposal rounds enough
+    - but they still pay the top-2 extraction cost
+  - among the tested values so far, `proposal_logit_gap_threshold = 1.0` is the most
+    promising point
+  - however, the current formal benchmark still does not show a clean win over
+    target-only
+- Updated next-question framing:
+  - it is no longer enough to ask:
+    - "can we shorten proposal rounds?"
+  - the sharper question is:
+    - "can we shorten proposal rounds with a signal whose own runtime tax is low enough
+      to keep the win?"
+
+## 2026-03-22 Logit-Gap Heuristic Replacement
+
+- The previous greedy proposal early-stop experiment used:
+  - `proposal_confidence_threshold`
+  - a top-1 probability signal
+- That design was replaced on the current mainline by:
+  - `proposal_logit_gap_threshold`
+  - a `top1 - top2` logit-gap signal
+- Reason for the replacement:
+  - the probability-based signal requires `logsumexp`
+  - the logit-gap signal only needs `topk(2)`
+  - this keeps the heuristic path lighter on the current HF-native stack
+- Current engineering status:
+  - the heuristic no longer needs `logsumexp` to make the early-stop decision
+  - greedy trace probability materialization remains optional diagnostic work only
+  - default benchmark runs keep `collect_traces = false`, so the mainline benchmark
+    path does not pay the old probability-tax
+- Verification after the replacement:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`65 passed`)
+- Saved shared-process comparison artifact:
+  - `outputs/analyses/proposal_logit_gap_compare_20260322_062515.json`
+- Reliable shared-process read-back on the maintained SmolLM2 path:
+  - target-only:
+    - `~1.566 s`
+  - baseline speculative (`gamma=2`, no heuristic):
+    - `~2.159 s`
+    - `draft_calls = 49`
+    - `target_calls = 26`
+  - logit-gap heuristic (`gamma=2`, `proposal_logit_gap_threshold = 2.0`):
+    - `~1.945 s`
+    - `draft_calls = 41`
+    - `target_calls = 32`
+- Strong interpretation:
+  - the logit-gap heuristic preserves the same useful direction as the previous
+    probability heuristic:
+    - fewer proposal appends
+    - fewer draft calls
+    - lower speculative wall-clock
+  - but the target-verify tradeoff remains real:
+    - `target_calls` rose from `26` to `32`
+  - on the current stack, logit-gap early-stop is best treated as:
+    - a cleaner, cheaper proposal-policy control knob
+    - not yet a complete wall-clock win over target-only
+
+## 2026-03-22 Depth-Gated Logit-Gap Follow-up (After Final-Step Fix)
+
+- `proposal_logit_gap_start_step` is now fully wired through:
+  - decode config
+  - greedy proposal behavior
+  - benchmark/profile metadata
+  - config examples
+  - regression tests
+- Additional engineering fix landed in the same round:
+  - skip logit-gap computation on the final proposal step
+  - that step cannot shorten the round, so the old work was pure overhead
+- Validation:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`69 passed`)
+
+### Artifacts
+
+- profile:
+  - `outputs/profiles/profile_20260322_065118.json`
+  - `outputs/profiles/profile_20260322_065202.json`
+- benchmark:
+  - `outputs/benchmarks/benchmark_20260322_065138.json`
+  - `outputs/benchmarks/benchmark_20260322_065222.json`
+
+### Profile read-back
+
+- config:
+  - `gamma = 2`
+  - `proposal_logit_gap_threshold = 1.0`
+
+- `start_step = 1`
+  - speculative wall:
+    - `~1.799 s`
+  - `draft_calls = 41`
+  - `target_calls = 29`
+  - `decoder.greedy_proposal_logit_gap`
+    - `27 calls`
+    - `~15.0 ms total`
+  - `decoder.propose`
+    - `~450.7 ms total`
+  - `hf.session.append_token`
+    - `~326.7 ms total`
+  - `hf.cudagraphs_decode.thin_forward`
+    - `~398.7 ms total`
+
+- `start_step = 2`
+  - speculative wall:
+    - `~1.941 s`
+  - `draft_calls = 49`
+  - `target_calls = 26`
+  - `decoder.greedy_proposal_logit_gap`
+    - absent
+    - effectively `0 calls`
+  - `decoder.propose`
+    - `~718.0 ms total`
+  - `hf.session.append_token`
+    - `~616.5 ms total`
+  - `hf.cudagraphs_decode.thin_forward`
+    - `~654.7 ms total`
+
+### Benchmark read-back
+
+- `start_step = 1`
+  - target-only:
+    - `~1.471 s`
+  - speculative:
+    - `~1.734 s`
+  - `draft_calls = 41`
+  - `target_calls = 29`
+  - `target_call_reduction_ratio = 54.69%`
+  - correctness:
+    - exact token/text match
+
+- `start_step = 2`
+  - target-only:
+    - `~1.510 s`
+  - speculative:
+    - `~1.770 s`
+  - `draft_calls = 49`
+  - `target_calls = 26`
+  - `target_call_reduction_ratio = 59.38%`
+  - correctness:
+    - exact token/text match
+
+### Updated interpretation
+
+- After the final-step fix, the result becomes much cleaner:
+  - with `gamma = 2`, `proposal_logit_gap_start_step = 2` leaves no non-final
+    proposal step where the heuristic can fire
+  - so `start_step = 2` is effectively a no-heuristic control
+- That is exactly what the profile now shows:
+  - `0` logit-gap calls
+  - the larger draft-call regime (`49`)
+  - the smaller target-call regime (`26`)
+- So on the maintained `gamma = 2` path:
+  - `proposal_logit_gap_start_step = 1`
+    - is the only meaningful heuristic setting
+  - `proposal_logit_gap_start_step >= 2`
+    - is effectively disabled once final-step gap work is removed
+- The main runtime problem remains:
+  - draft single-token decode cost
+  - not the small heuristic scalar itself
+
+## 2026-03-22 Three-Way Interleaved Logit-Gap Compare
+
+- Added a dedicated three-way interleaved benchmark runner that compares:
+  - `target_only`
+  - `speculative_logit_gap_on`
+  - `speculative_logit_gap_off`
+- Important design choice:
+  - the `off` variant disables the heuristic by setting:
+    - `proposal_logit_gap_threshold = null`
+  - this is more semantically stable than using `start_step = 2`, which only acts
+    like "off" on the current `gamma = 2` path after the final-step fix
+- Validation:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests`
+    - pass (`71 passed` after adding the new benchmark tests)
+
+### New artifacts
+
+- three-way interleaved benchmark, `repeat_runs = 3`:
+  - `outputs/benchmarks/benchmark_logit_gap_compare_20260322_070709.json`
+- three-way interleaved benchmark, `repeat_runs = 5`:
+  - `outputs/benchmarks/benchmark_logit_gap_compare_20260322_070908.json`
+- benchmark + draft append-token breakdown summary:
+  - `outputs/analyses/logit_gap_compare_and_draft_append_token_breakdown_20260322_070714.json`
+
+### Noise-reduced benchmark read-back (`repeat_runs = 5`)
+
+- config:
+  - `gamma = 2`
+  - logit-gap "on":
+    - `proposal_logit_gap_threshold = 1.0`
+    - `proposal_logit_gap_start_step = 1`
+  - logit-gap "off":
+    - `proposal_logit_gap_threshold = null`
+
+- target-only:
+  - `wall ~= 1.600 s`
+  - `wall std ~= 0.089 s`
+  - `tokens/s ~= 40.09`
+
+- logit-gap on:
+  - `wall ~= 1.673 s`
+  - `wall std ~= 0.022 s`
+  - `tokens/s ~= 38.27`
+  - `target_calls = 29`
+  - `draft_calls = 41`
+  - `speedup_vs_target_only ~= 0.957`
+
+- logit-gap off:
+  - `wall ~= 1.791 s`
+  - `wall std ~= 0.025 s`
+  - `tokens/s ~= 35.74`
+  - `target_calls = 26`
+  - `draft_calls = 49`
+  - `speedup_vs_target_only ~= 0.894`
+
+### What the three-way compare clarified
+
+- Enabling the heuristic (`on`) relative to disabling it (`off`) yields:
+  - `~0.118 s` wall-clock saved
+  - `~1.071x` tokens/s ratio
+  - `8` fewer draft calls
+  - `3` more target calls
+  - `+0.086` acceptance-rate delta
+- This is a cleaner answer than the earlier separate benchmark runs:
+  - under shared-process interleaving, the `on` variant is materially better than `off`
+  - the remaining gap to `target-only` is now much smaller than the old noisy runs suggested
+- Current best reading:
+  - logit-gap-on is not yet a clear win over `target-only`
+  - but it is close enough that runtime noise previously hid part of the real improvement
+
+## 2026-03-22 Draft Single-Token Runtime Deep Dive
+
+- Used the maintained SmolLM2 draft path to probe:
+  - `hf.session.append_token`
+  - compiled draft:
+    - static cache + `cudagraphs`
+  - shadow draft:
+    - same static-cache path, but `compile_enabled = false`
+
+### Key artifact
+
+- `outputs/analyses/logit_gap_compare_and_draft_append_token_breakdown_20260322_070714.json`
+
+### Wrapper-level breakdown
+
+- compiled draft append-token:
+  - total wrapper wall:
+    - `~25.76 ms`
+  - `hf.session.append_token.forward`
+    - `~25.41 ms`
+  - `hf.forward_causal_lm.cudagraphs_dispatch`
+    - `~25.10 ms`
+  - prepare/cache-position/commit together:
+    - well under `0.3 ms`
+
+- shadow no-compile append-token:
+  - total wrapper wall:
+    - `~30.22 ms`
+  - `hf.session.append_token.forward`
+    - `~29.96 ms`
+  - `hf.forward_causal_lm.model_call`
+    - `~29.87 ms`
+  - prepare/cache-position/commit together:
+    - also negligible
+
+### Internal attribution
+
+- The compiled path did not produce module-group hook data:
+  - `module_group_stats = []`
+- Most likely reason:
+  - the `cudagraphs` compiled path bypasses the Python-level per-module hook
+    instrumentation that the forward-breakdown probe relies on
+- The shadow no-compile probe therefore remains the usable attribution proxy for
+  "what is inside one draft append-token forward?"
+
+- Shadow module-group attribution:
+  - `decoder_layers_total`
+    - overwhelmingly dominant
+  - `embed_tokens`
+    - small
+  - `lm_head`
+    - small
+  - `norm`
+    - small
+
+### Updated interpretation
+
+- The append-token hot path is not slow because of wrapper code.
+- It is slow because of the model forward itself.
+- On the current path:
+  - `cudagraphs` already trims a few milliseconds off the single-token draft append
+  - but the remaining time is still overwhelmingly in decoder-layer compute
+- So the next meaningful optimization target is still:
+  - reduce how many single-token draft forwards we do
+  - or make the forward kernel path itself cheaper
+
+## 2026-03-22 Round-Level Gating And Draft Runtime Shaping
+
+- Added a new round-level conservative mode:
+  - `single_step`
+  - selected before `_propose(...)`
+  - emits at most one verified token for that round
+  - suppresses the usual all-accepted extra target token
+- The two current gate inputs are:
+  - `round_single_step_after_correction`
+  - `round_single_step_logit_gap_threshold`
+- Important implementation choice:
+  - the "not speculate" branch was intentionally implemented as a conservative verified
+    single-step round, not a bespoke direct target-only emit path
+  - this keeps the decoder on the already-maintained target verify semantics instead of
+    introducing a second correctness-sensitive target path inside the main loop
+- Added new observability:
+  - `RoundTrace.round_mode`
+  - `RoundTrace.gating_reason`
+  - `DecodingMetrics.single_step_rounds`
+  - `DecodingMetrics.single_step_rounds_after_correction`
+  - `DecodingMetrics.single_step_rounds_from_logit_gap`
+- On the draft runtime-shaping side:
+  - `HFModelConfig.max_decoder_layers` is now a real HF adapter feature
+  - decoder-layer cropping happens before cache resolution and compile setup
+  - current supported container resolver order:
+    - `model.model.layers`
+    - `model.transformer.h`
+    - `model.gpt_neox.layers`
+    - `model.backbone.layers`
+- Current environment reality:
+  - `torchao` is not installed in the active `specdec` conda env
+  - `bitsandbytes` is not installed either
+- Therefore:
+  - layer cropping is the immediately usable draft-shaping lever on this native-Windows
+    stack
+  - quantization support is intentionally experimental and explicitly guarded so the
+    config fails clearly instead of silently drifting onto an unsupported path
+- Added separate forward-looking notes:
+  - `self_speculative_early_exit_notes.md`
+  - `data_driven_cost_model_notes.md`
+- Real-model sanity read-back on the maintained SmolLM2 compiled-draft path:
+  - `round_single_step_after_correction = true`
+    - remained exact against target-only
+    - but increased wall-clock and target calls vs the current baseline speculative path
+  - `round_single_step_logit_gap_threshold = 1.0`
+    - remained not correctness-safe on the maintained HF `cached_batched` path even
+      after fixing the accepted single-step target-state handoff
+    - also lost wall-clock substantially
+- So the current product decision is:
+  - keep `round_single_step_after_correction` available
+  - keep `round_single_step_logit_gap_threshold` out of the maintained HF real-model
+    mainline for now via an explicit runtime guard
+
+## 2026-03-22 Thin-vs-Generic CUDAGraphs Probe
+
+- Added direct probe handles for the compiled cudagraphs decode wrapper so the runtime
+  probe can compare:
+  - wrapper direct
+  - wrapped generic forward direct
+  - thin forward direct
+- This was meant to answer a narrower question than the earlier compiled-vs-shadow
+  comparison:
+  - not "does cudagraphs help at all?"
+  - but:
+    - "inside the cudagraphs route, does the thin single-token specialization still
+      buy us meaningful time?"
+
+### Validation
+
+- `ruff check src/specdec tests`
+  - pass
+- `pytest tests`
+  - pass (`76 passed`)
+
+### Artifact
+
+- `outputs/analyses/draft_cudagraphs_thin_vs_generic_probe_20260322_072218.json`
+
+### Real-model read-back
+
+- compiled draft:
+  - `session_append_token_from_fork`
+    - `~28.49 ms`
+  - `forward_causal_lm_cached_single_token_compiled`
+    - `~25.10 ms`
+  - `compiled_forward_cached_single_token_direct`
+    - `~24.87 ms`
+  - `cudagraphs_generic_forward_cached_single_token_direct`
+    - `~25.40 ms`
+  - `cudagraphs_thin_forward_cached_single_token_direct`
+    - `~25.37 ms`
+
+- shadow no-compile draft:
+  - `session_append_token_from_fork`
+    - `~33.81 ms`
+  - `forward_causal_lm_cached_single_token_eager`
+    - `~30.54 ms`
+
+### Key interpretation
+
+- The thin-vs-generic gap is effectively zero on this maintained stack:
+  - `generic - thin ~= 0.03 ms`
+  - ratio:
+    - `~1.001x`
+- That is far too small to explain the remaining gap to target-only.
+- So the answer to the user’s "do 2 first" branch is now clear:
+  - yes, we checked it
+  - no, it does not appear to be the lever that will move end-to-end wall-clock
+- This strongly supports pivoting back to route 1:
+  - reduce draft single-token call count
+
+## 2026-03-22 Interleaved Threshold Sweep After Thin/Generic Probe
+
+- After concluding that thin-path headroom is negligible, we returned to route 1 and
+  ran a same-process interleaved threshold sweep across:
+  - `off`
+  - `1.0`
+  - `1.5`
+  - `2.0`
+  - `3.0`
+
+### Artifact
+
+- `outputs/analyses/logit_gap_threshold_sweep_interleaved_20260322_072506.json`
+
+### Read-back
+
+- target-only:
+  - `~1.671 s`
+
+- off:
+  - `~1.899 s`
+  - `draft_calls = 49`
+  - `target_calls = 26`
+
+- threshold `1.0`
+  - `~1.734 s`
+  - `draft_calls = 41`
+  - `target_calls = 29`
+
+- threshold `1.5`
+  - `~1.795 s`
+  - `draft_calls = 41`
+  - `target_calls = 31`
+
+- threshold `2.0`
+  - `~1.865 s`
+  - `draft_calls = 41`
+  - `target_calls = 32`
+
+- threshold `3.0`
+  - `~1.800 s`
+  - `draft_calls = 39`
+  - `target_calls = 33`
+
+### Interpretation
+
+- On the maintained `gamma = 2` path, threshold `1.0` remains the best tested point.
+- More aggressive thresholds do sometimes shave a few more draft calls:
+  - threshold `3.0` gets to `39`
+- but they pay back too much on target verifies:
+  - threshold `3.0` rises to `33` target calls
+- So the current policy conclusion is:
+  - we have probably extracted most of the low-risk win available from simple
+    logit-gap threshold tuning on `gamma = 2`
+  - further improvement is unlikely to come from just pushing the threshold harder

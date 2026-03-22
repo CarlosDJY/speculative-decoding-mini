@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specdec-mini"
+version = "0.1.0"
+description = "A maintainable mini implementation of speculative decoding."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "OpenAI Codex" }
+]
+dependencies = [
+  "accelerate>=1.10.0",
+  "PyYAML>=6.0.2",
+  "rich>=14.0.0",
+  "safetensors>=0.6.0",
+  "sentencepiece>=0.2.0",
+  "transformers>=4.57.0",
+  "typer>=0.17.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4.0",
+  "ruff>=0.12.0",
+]
+onnx = [
+  "onnxruntime-gpu>=1.22.0",
+]
+
+[project.scripts]
+specdec = "specdec.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

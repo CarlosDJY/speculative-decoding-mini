@@ -1,0 +1,35 @@
+runtime: transformers
+
+# Recommended default pair for this machine:
+# - draft: Qwen/Qwen3.5-0.8B-Base
+# - target: Qwen/Qwen3.5-2B-Base
+# Rationale:
+# - Base models are easier for raw next-token decoding than chat/instruct checkpoints.
+# - 0.8B + 2B is a safer default on a 16 GB GPU when both models are loaded together.
+# - 4B can be tried later as an optional target once the real-model path is stable.
+
+draft_model:
+  model_name: Qwen/Qwen3.5-0.8B-Base
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: true
+
+target_model:
+  model_name: Qwen/Qwen3.5-2B-Base
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: true
+
+decode:
+  gamma: 4
+  max_new_tokens: 64
+  stop_on_eos: true
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

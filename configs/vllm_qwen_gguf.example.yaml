@@ -1,0 +1,41 @@
+# This file documents the recommended serving-side setup for GGUF Qwen models.
+# It is not wired into the current CLI yet.
+
+runtime: vllm
+source: modelscope
+platform_note: "As of 2026-03-21, official vLLM GPU docs still require Linux and say Windows is not supported natively."
+
+draft_model:
+  repo_id: unsloth/Qwen3.5-0.8B-GGUF
+  tokenizer: Qwen/Qwen3.5-0.8B
+  gguf_filename: "<choose-a-single-file-gguf>"
+  modelscope_url: https://modelscope.cn/models/unsloth/Qwen3.5-0.8B-GGUF
+
+target_model:
+  repo_id: unsloth/Qwen3.5-4B-GGUF
+  tokenizer: Qwen/Qwen3.5-4B
+  gguf_filename: "<choose-a-single-file-gguf>"
+  modelscope_url: https://modelscope.cn/models/unsloth/Qwen3.5-4B-GGUF
+
+serve_examples:
+  draft:
+    env:
+      VLLM_USE_MODELSCOPE: "true"
+    command: >-
+      vllm serve /path/to/draft.gguf
+      --tokenizer Qwen/Qwen3.5-0.8B
+      --port 8001
+      --tensor-parallel-size 1
+  target:
+    env:
+      VLLM_USE_MODELSCOPE: "true"
+    command: >-
+      vllm serve /path/to/target.gguf
+      --tokenizer Qwen/Qwen3.5-4B
+      --port 8002
+      --tensor-parallel-size 1
+
+notes:
+  - Prefer a single-file GGUF because official vLLM GGUF support currently only supports single-file models.
+  - Use the base model tokenizer instead of converting tokenizer assets from GGUF.
+  - Treat this as the serving and benchmarking path, not the primary path for the custom speculative decoding core.

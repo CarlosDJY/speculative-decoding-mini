@@ -1,0 +1,921 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import torch
+
+from .adapters.base import ModelAdapter, ModelSession, ensure_tokenizer_compatible
+from .adapters.hf import HFModelAdapter
+from .config import DecodeConfig, SamplingConfig
+from .exceptions import InvalidProbabilityError
+from .forward_breakdown import forward_breakdown_scope
+from .metrics import MetricsTracker
+from .profiling import profile_block, profiled
+from .sampling import Sampler, correction_distribution
+from .schemas import GenerationResult, ProposalStep, RoundTrace
+
+
+class SpeculativeDecoder:
+    def __init__(
+        self,
+        draft_model: ModelAdapter,
+        target_model: ModelAdapter,
+        *,
+        decode_config: DecodeConfig,
+        sampling_config: SamplingConfig,
+        seed: int | None = None,
+    ) -> None:
+        ensure_tokenizer_compatible(draft_model, target_model)
+        self.draft_model = draft_model
+        self.target_model = target_model
+        self.decode_config = decode_config
+        self.sampling_config = sampling_config
+        self.sampler = Sampler(sampling_config, seed=seed)
+        if (
+            self.decode_config.proposal_logit_gap_threshold is not None
+            and self.sampling_config.strategy != "greedy"
+        ):
+            raise ValueError(
+                "decode.proposal_logit_gap_threshold currently supports only greedy sampling."
+            )
+        if (
+            self.decode_config.round_single_step_logit_gap_threshold is not None
+            and self.sampling_config.strategy != "greedy"
+        ):
+            raise ValueError(
+                "decode.round_single_step_logit_gap_threshold currently supports only "
+                "greedy sampling."
+            )
+        if (
+            self.decode_config.round_single_step_logit_gap_threshold is not None
+            and self.decode_config.target_verify_mode == "cached_batched"
+            and isinstance(self.target_model, HFModelAdapter)
+        ):
+            raise ValueError(
+                "decode.round_single_step_logit_gap_threshold is currently not "
+                "correctness-safe on the maintained HF cached-batched path. Use "
+                "`round_single_step_after_correction` first on real-model runs."
+            )
+        if (
+            self.decode_config.round_single_step_after_zero_accept_rounds is not None
+            and self.sampling_config.strategy != "greedy"
+        ):
+            raise ValueError(
+                "decode.round_single_step_after_zero_accept_rounds currently supports only "
+                "greedy sampling."
+            )
+        if (
+            self.decode_config.round_single_step_after_low_accept_rounds is not None
+            and self.sampling_config.strategy != "greedy"
+        ):
+            raise ValueError(
+                "decode.round_single_step_after_low_accept_rounds currently supports only "
+                "greedy sampling."
+            )
+
+    @profiled("decoder.generate")
+    def generate(
+        self,
+        prompt_token_ids: Sequence[int],
+        *,
+        collect_traces: bool = True,
+    ) -> GenerationResult:
+        prompt = list(prompt_token_ids)
+        full_ids = list(prompt)
+        generated_ids: list[int] = []
+        traces: list[RoundTrace] = []
+        metrics = MetricsTracker()
+        stopped_by_eos = False
+        round_index = 0
+        current_round_gamma = self._initial_round_gamma()
+        deferred_target_token_id: int | None = None
+        force_single_step_next_round = False
+        single_step_cooldown_remaining = 0
+        single_step_cooldown_reason: str | None = None
+        consecutive_zero_accept_rounds = 0
+        consecutive_low_accept_rounds = 0
+        draft_session = self.draft_model.start_session(full_ids)
+        target_session = self.target_model.start_session(full_ids)
+        metrics.record_draft_call()
+        metrics.record_target_call()
+        if (
+            self.decode_config.target_verify_mode == "cached_batched"
+            and not target_session.supports_rewind
+            and not self._uses_deterministic_greedy_verify()
+        ):
+            raise ValueError(
+                "decode.target_verify_mode='cached_batched' requires a rewindable target "
+                "session unless deterministic greedy verify is in use."
+            )
+
+        while len(generated_ids) < self.decode_config.max_new_tokens:
+            remaining = self.decode_config.max_new_tokens - len(generated_ids)
+            draft_round_prefix_length = draft_session.prefix_length
+            round_mode, gating_reason = self._resolve_round_mode(
+                draft_session=draft_session,
+                remaining=remaining,
+                force_single_step_next_round=force_single_step_next_round,
+                single_step_cooldown_remaining=single_step_cooldown_remaining,
+                single_step_cooldown_reason=single_step_cooldown_reason,
+            )
+            force_single_step_next_round = False
+            if (
+                gating_reason in {"zero_accept_cooldown", "low_accept_cooldown"}
+                and single_step_cooldown_remaining > 0
+            ):
+                single_step_cooldown_remaining -= 1
+                if single_step_cooldown_remaining <= 0:
+                    single_step_cooldown_reason = None
+            metrics.record_round(round_mode=round_mode, gating_reason=gating_reason)
+            proposal_length = (
+                1 if round_mode == "single_step" else min(current_round_gamma, remaining)
+            )
+            allow_extra_target_token = round_mode != "single_step"
+            (
+                proposal_steps,
+                proposal_distributions,
+                proposal_session,
+                proposal_logits_history,
+            ) = self._propose(
+                draft_session=draft_session,
+                proposal_length=proposal_length,
+                collect_traces=collect_traces,
+                metrics=metrics,
+            )
+            proposed_ids = [step.token_id for step in proposal_steps]
+            trace = self._create_round_trace(
+                round_index=round_index,
+                proposal_steps=proposal_steps,
+                collect_traces=collect_traces,
+                round_mode=round_mode,
+                gating_reason=gating_reason,
+            )
+
+            target_round_logits: list[torch.Tensor] | None = None
+            target_round_greedy_token_ids: list[int] | None = None
+            target_distributions: list[torch.Tensor] | None = None
+            target_verification_session = target_session
+            target_verification_leading_token_ids: list[int] = []
+            if self.decode_config.target_verify_mode == "cached_batched":
+                (
+                    target_round_logits,
+                    round_prefix_length,
+                    deferred_target_token_id,
+                    target_verification_session,
+                    target_verification_leading_token_ids,
+                ) = self._prepare_target_cached_batched_round(
+                    target_session=target_session,
+                    proposed_ids=proposed_ids,
+                    deferred_target_token_id=deferred_target_token_id,
+                    metrics=metrics,
+                )
+                if self._uses_deterministic_greedy_verify():
+                    target_round_greedy_token_ids = [
+                        self._greedy_token_id_from_logits(logits)
+                        for logits in target_round_logits
+                    ]
+                else:
+                    target_distributions = [
+                        self.sampler.distribution_from_logits(logits)
+                        for logits in target_round_logits
+                    ]
+            else:
+                round_prefix_length = target_session.prefix_length
+
+            all_accepted = True
+            accepted_count = 0
+            for index, step in enumerate(proposal_steps):
+                proposed_id = step.token_id
+                target_token_id: int | None = None
+                if self._uses_deterministic_greedy_verify():
+                    if target_round_greedy_token_ids is not None:
+                        target_token_id = target_round_greedy_token_ids[index]
+                    else:
+                        target_token_id = self._greedy_token_id_from_logits(
+                            target_session.current_logits
+                        )
+                    accepted = proposed_id == target_token_id
+                    acceptance_probability = 1.0 if accepted else 0.0
+                    uniform_draw = None
+                else:
+                    if target_distributions is not None:
+                        target_distribution = target_distributions[index]
+                    else:
+                        target_distribution = self.sampler.distribution_from_logits(
+                            target_session.current_logits
+                        )
+                    if proposal_distributions is None:
+                        raise RuntimeError("Non-greedy proposal path requires draft distributions.")
+                    draft_distribution = proposal_distributions[index]
+                    q_value = float(draft_distribution[proposed_id].item())
+                    p_value = float(target_distribution[proposed_id].item())
+                    if q_value <= 0:
+                        raise InvalidProbabilityError(
+                            "Draft proposed a token with zero probability in its own distribution."
+                        )
+
+                    acceptance_probability = min(1.0, p_value / q_value)
+                    if acceptance_probability >= 1.0 - 1e-12:
+                        uniform_draw = None
+                        accepted = True
+                    else:
+                        uniform_draw = self.sampler.uniform()
+                        accepted = uniform_draw <= acceptance_probability
+
+                if trace is not None:
+                    trace.acceptance_probabilities.append(acceptance_probability)
+                    trace.uniform_draws.append(uniform_draw)
+
+                if accepted:
+                    self._append_token(
+                        token_id=proposed_id,
+                        full_ids=full_ids,
+                        generated_ids=generated_ids,
+                        metrics=metrics,
+                        trace=trace,
+                        event="accepted",
+                    )
+                    accepted_count += 1
+                    if self._is_eos(proposed_id):
+                        stopped_by_eos = True
+                        break
+                    if len(generated_ids) >= self.decode_config.max_new_tokens:
+                        break
+                    if target_round_logits is None:
+                        target_session.append_token(proposed_id)
+                        metrics.record_target_call()
+                    continue
+
+                all_accepted = False
+                if trace is not None:
+                    trace.rejection_index = index
+                if self._uses_deterministic_greedy_verify():
+                    corrected_token_id = int(target_token_id)
+                    if trace is not None:
+                        trace.used_correction_fallback = False
+                else:
+                    corrected_distribution, used_fallback = correction_distribution(
+                        target_distribution,
+                        draft_distribution,
+                    )
+                    if trace is not None:
+                        trace.used_correction_fallback = used_fallback
+                    corrected_token_id = self.sampler.sample_token(corrected_distribution)
+                if target_round_logits is not None:
+                    if target_session.supports_rewind:
+                        target_session.rewind(
+                            prefix_length=round_prefix_length + accepted_count,
+                            current_logits=target_round_logits[accepted_count],
+                        )
+                    else:
+                        target_session = self._commit_target_prefix_after_nonrewind_rejection(
+                            target_session=target_session,
+                            verification_session=target_verification_session,
+                            verification_leading_token_ids=target_verification_leading_token_ids,
+                            accepted_token_ids=proposed_ids[:accepted_count],
+                            metrics=metrics,
+                        )
+                self._append_token(
+                    token_id=corrected_token_id,
+                    full_ids=full_ids,
+                    generated_ids=generated_ids,
+                    metrics=metrics,
+                    trace=trace,
+                    event="corrected",
+                )
+                if trace is not None:
+                    trace.correction_token_id = corrected_token_id
+                if self._is_eos(corrected_token_id):
+                    stopped_by_eos = True
+                if not stopped_by_eos and len(generated_ids) < self.decode_config.max_new_tokens:
+                    draft_session = self._advance_draft_session_after_rejection(
+                        draft_session=draft_session,
+                        proposal_session=proposal_session,
+                        proposal_start_prefix_length=draft_round_prefix_length,
+                        proposal_logits_history=proposal_logits_history,
+                        accepted_token_ids=proposed_ids[:accepted_count],
+                        correction_token_id=corrected_token_id,
+                        metrics=metrics,
+                    )
+                    (
+                        target_session,
+                        deferred_target_token_id,
+                    ) = self._advance_target_session_after_commit(
+                        target_session=target_session,
+                        token_id=corrected_token_id,
+                        deferred_target_token_id=deferred_target_token_id,
+                        metrics=metrics,
+                    )
+                    current_round_gamma = self._gamma_after_rejection(
+                        current_round_gamma=current_round_gamma,
+                        accepted_count=accepted_count,
+                    )
+                    force_single_step_next_round = (
+                        self.decode_config.round_single_step_after_correction
+                    )
+                break
+
+            if all_accepted and not stopped_by_eos:
+                if not allow_extra_target_token:
+                    if (
+                        len(generated_ids) < self.decode_config.max_new_tokens
+                        and not stopped_by_eos
+                    ):
+                        draft_session = self._advance_draft_session_after_single_step_accept(
+                            proposal_session=proposal_session,
+                            accepted_token_id=proposal_steps[-1].token_id,
+                            metrics=metrics,
+                        )
+                        if not target_session.supports_rewind:
+                            target_session = target_verification_session
+                        (
+                            target_session,
+                            deferred_target_token_id,
+                        ) = self._advance_target_session_after_single_step_accept(
+                            target_session=target_session,
+                            verification_session=target_verification_session,
+                            round_prefix_length=round_prefix_length,
+                            target_round_logits=target_round_logits,
+                            accepted_token_id=proposal_steps[-1].token_id,
+                            deferred_target_token_id=deferred_target_token_id,
+                            metrics=metrics,
+                        )
+                elif len(generated_ids) < self.decode_config.max_new_tokens:
+                    if self._uses_deterministic_greedy_verify():
+                        if target_round_greedy_token_ids is not None:
+                            extra_token_id = target_round_greedy_token_ids[len(proposal_steps)]
+                        else:
+                            extra_token_id = self._greedy_token_id_from_logits(
+                                target_session.current_logits
+                            )
+                    else:
+                        if target_distributions is not None:
+                            extra_distribution = target_distributions[len(proposal_steps)]
+                        else:
+                            extra_distribution = self.sampler.distribution_from_logits(
+                                target_session.current_logits
+                            )
+                        extra_token_id = self.sampler.sample_token(extra_distribution)
+                    self._append_token(
+                        token_id=extra_token_id,
+                        full_ids=full_ids,
+                        generated_ids=generated_ids,
+                        metrics=metrics,
+                        trace=trace,
+                        event="extra",
+                    )
+                    if trace is not None:
+                        trace.extra_token_id = extra_token_id
+                    if self._is_eos(extra_token_id):
+                        stopped_by_eos = True
+                    if (
+                        not stopped_by_eos
+                        and len(generated_ids) < self.decode_config.max_new_tokens
+                    ):
+                        draft_session = self._advance_draft_session_after_all_accepted(
+                            proposal_session=proposal_session,
+                            final_proposal_token_id=proposal_steps[-1].token_id,
+                            extra_token_id=extra_token_id,
+                            metrics=metrics,
+                        )
+                        if not target_session.supports_rewind:
+                            target_session = target_verification_session
+                        (
+                            target_session,
+                            deferred_target_token_id,
+                        ) = self._advance_target_session_after_commit(
+                            target_session=target_session,
+                            token_id=extra_token_id,
+                            deferred_target_token_id=deferred_target_token_id,
+                            metrics=metrics,
+                        )
+                    else:
+                        draft_session = proposal_session
+                    current_round_gamma = self._gamma_after_all_accepted(
+                        current_round_gamma=current_round_gamma
+                    )
+
+            if trace is not None:
+                traces.append(trace)
+            if round_mode == "speculative":
+                if not all_accepted and accepted_count == 0:
+                    consecutive_zero_accept_rounds += 1
+                else:
+                    consecutive_zero_accept_rounds = 0
+                if self._is_low_accept_round(
+                    all_accepted=all_accepted,
+                    accepted_count=accepted_count,
+                ):
+                    consecutive_low_accept_rounds += 1
+                else:
+                    consecutive_low_accept_rounds = 0
+                cooldown_reason = self._resolve_round_end_single_step_cooldown_reason(
+                    consecutive_zero_accept_rounds=consecutive_zero_accept_rounds,
+                    consecutive_low_accept_rounds=consecutive_low_accept_rounds,
+                )
+                if cooldown_reason is not None:
+                    single_step_cooldown_remaining = (
+                        self.decode_config.round_single_step_cooldown_rounds
+                    )
+                    single_step_cooldown_reason = cooldown_reason
+                    if cooldown_reason == "zero_accept_cooldown":
+                        consecutive_zero_accept_rounds = 0
+                    elif cooldown_reason == "low_accept_cooldown":
+                        consecutive_low_accept_rounds = 0
+            round_index += 1
+
+            if stopped_by_eos:
+                break
+
+        text = self.target_model.decode(full_ids)
+        return GenerationResult(
+            prompt_token_ids=prompt,
+            generated_token_ids=generated_ids,
+            full_token_ids=full_ids,
+            text=text,
+            round_traces=traces,
+            metrics=metrics.snapshot(stopped_by_eos=stopped_by_eos),
+        )
+
+    def generate_from_text(self, prompt: str, *, collect_traces: bool = True) -> GenerationResult:
+        prompt_ids = self.target_model.encode(prompt)
+        return self.generate(prompt_ids, collect_traces=collect_traces)
+
+    @profiled("decoder.propose")
+    def _propose(
+        self,
+        draft_session: ModelSession,
+        proposal_length: int,
+        collect_traces: bool,
+        metrics: MetricsTracker,
+    ) -> tuple[list[ProposalStep], list[torch.Tensor] | None, ModelSession, list[torch.Tensor]]:
+        proposal_session = draft_session if draft_session.supports_rewind else draft_session.fork()
+        steps: list[ProposalStep] = []
+        distributions: list[torch.Tensor] | None = (
+            None if self._uses_deterministic_greedy_verify() else []
+        )
+        logits_history = [proposal_session.current_logits]
+        compute_greedy_probability = collect_traces
+        for step_index in range(proposal_length):
+            is_last_proposal_token = step_index == proposal_length - 1
+            proposal_logit_gap: float | None = None
+            if self._uses_deterministic_greedy_verify():
+                if self._should_compute_greedy_proposal_logit_gap(
+                    step_index=step_index,
+                    is_last_proposal_token=is_last_proposal_token,
+                ):
+                    token_id, proposal_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(
+                        proposal_session.current_logits,
+                    )
+                else:
+                    token_id = self._greedy_token_id_from_logits(proposal_session.current_logits)
+                if compute_greedy_probability:
+                    token_probability = self._greedy_token_probability_from_logits(
+                        proposal_session.current_logits,
+                        token_id=token_id,
+                    )
+                else:
+                    token_probability = 1.0
+            else:
+                if distributions is None:
+                    raise RuntimeError("Non-greedy proposal path requires draft distributions.")
+                distribution = self.sampler.distribution_from_logits(
+                    proposal_session.current_logits
+                )
+                token_id = self.sampler.sample_token(distribution)
+                token_probability = float(distribution[token_id].item())
+            metrics.record_drafted_tokens(1)
+            steps.append(
+                ProposalStep(
+                    token_id=token_id,
+                    token_probability=token_probability,
+                )
+            )
+            if distributions is not None:
+                distributions.append(distribution)
+            if (
+                self._is_eos(token_id)
+                or is_last_proposal_token
+                or self._should_stop_greedy_proposal_early(proposal_logit_gap=proposal_logit_gap)
+            ):
+                break
+            with forward_breakdown_scope("draft.proposal_append_token"):
+                logits_after_append = proposal_session.append_token(token_id)
+            metrics.record_draft_call()
+            logits_history.append(logits_after_append)
+        return steps, distributions, proposal_session, logits_history
+
+    @profiled("decoder.advance_draft_after_rejection")
+    def _advance_draft_session_after_rejection(
+        self,
+        *,
+        draft_session: ModelSession,
+        proposal_session: ModelSession,
+        proposal_start_prefix_length: int,
+        proposal_logits_history: Sequence[torch.Tensor],
+        accepted_token_ids: Sequence[int],
+        correction_token_id: int,
+        metrics: MetricsTracker,
+    ) -> ModelSession:
+        accepted_count = len(accepted_token_ids)
+        if proposal_session.supports_rewind:
+            proposal_session.rewind(
+                prefix_length=proposal_start_prefix_length + accepted_count,
+                current_logits=proposal_logits_history[accepted_count],
+            )
+            with forward_breakdown_scope("draft.rejection_recovery_append_token"):
+                proposal_session.append_token(int(correction_token_id))
+            metrics.record_draft_call()
+            return proposal_session
+
+        replay_token_ids = [*map(int, accepted_token_ids), int(correction_token_id)]
+        with (
+            profile_block("decoder.draft_rejection_replay_batched_call"),
+            forward_breakdown_scope("draft.rejection_replay_append_tokens"),
+        ):
+            draft_session.append_tokens(replay_token_ids)
+        metrics.record_draft_call(
+            draft_session.append_tokens_call_count(replay_token_ids)
+        )
+        return draft_session
+
+    def _advance_draft_session_after_all_accepted(
+        self,
+        *,
+        proposal_session: ModelSession,
+        final_proposal_token_id: int,
+        extra_token_id: int,
+        metrics: MetricsTracker,
+    ) -> ModelSession:
+        catchup_token_ids = [int(final_proposal_token_id), int(extra_token_id)]
+        if self._uses_deterministic_greedy_verify():
+            with (
+                profile_block("decoder.draft_all_accepted_catchup_batched_call"),
+                forward_breakdown_scope("draft.all_accepted_catchup_append_tokens"),
+            ):
+                proposal_session.append_tokens(catchup_token_ids)
+            metrics.record_draft_call(
+                proposal_session.append_tokens_call_count(catchup_token_ids)
+            )
+            return proposal_session
+
+        with forward_breakdown_scope("draft.all_accepted_catchup_append_token"):
+            proposal_session.append_token(catchup_token_ids[0])
+        with forward_breakdown_scope("draft.all_accepted_catchup_append_token"):
+            proposal_session.append_token(catchup_token_ids[1])
+        metrics.record_draft_call(2)
+        return proposal_session
+
+    def _append_token(
+        self,
+        *,
+        token_id: int,
+        full_ids: list[int],
+        generated_ids: list[int],
+        metrics: MetricsTracker,
+        trace: RoundTrace | None,
+        event: str,
+    ) -> None:
+        full_ids.append(token_id)
+        generated_ids.append(token_id)
+        if event == "accepted":
+            metrics.record_accepted_token()
+            if trace is not None:
+                trace.accepted_token_ids.append(token_id)
+            return
+        if event == "corrected":
+            metrics.record_corrected_token()
+            return
+        if event == "extra":
+            metrics.record_extra_target_token()
+            return
+        raise ValueError(f"Unsupported append event: {event}")
+
+    def _create_round_trace(
+        self,
+        *,
+        round_index: int,
+        proposal_steps: Sequence[ProposalStep],
+        collect_traces: bool,
+        round_mode: str,
+        gating_reason: str | None,
+    ) -> RoundTrace | None:
+        if not collect_traces:
+            return None
+        return RoundTrace(
+            round_index=round_index,
+            draft_token_ids=[step.token_id for step in proposal_steps],
+            draft_token_probabilities=[step.token_probability for step in proposal_steps],
+            round_mode=round_mode,
+            gating_reason=gating_reason,
+        )
+
+    def _is_eos(self, token_id: int) -> bool:
+        if not self.decode_config.stop_on_eos:
+            return False
+        eos_token_id = self.target_model.eos_token_id
+        return eos_token_id is not None and token_id == eos_token_id
+
+    def _uses_deterministic_greedy_verify(self) -> bool:
+        return self.sampling_config.strategy == "greedy"
+
+    def _greedy_token_id_from_logits(self, logits: torch.Tensor) -> int:
+        return int(torch.argmax(logits).item())
+
+    @profiled("decoder.greedy_proposal_logit_gap")
+    def _greedy_token_id_and_logit_gap_from_logits(
+        self,
+        logits: torch.Tensor,
+    ) -> tuple[int, float]:
+        vector = logits.detach().flatten().to(dtype=torch.float32)
+        if vector.numel() == 0:
+            raise ValueError("Cannot decode greedy proposal token from an empty logits vector.")
+        if vector.numel() == 1:
+            return 0, 0.0
+        top_values, top_indices = torch.topk(vector, k=2)
+        top_logit_gap = float((top_values[0] - top_values[1]).item())
+        return int(top_indices[0].item()), top_logit_gap
+
+    @profiled("decoder.greedy_proposal_trace_probability")
+    def _greedy_token_probability_from_logits(
+        self,
+        logits: torch.Tensor,
+        *,
+        token_id: int,
+    ) -> float:
+        vector = logits.detach().flatten().to(dtype=torch.float32)
+        if vector.numel() == 0:
+            raise ValueError(
+                "Cannot decode greedy proposal probability from an empty logits vector."
+            )
+        if not (0 <= token_id < vector.numel()):
+            raise ValueError(f"Greedy proposal token_id {token_id} is out of bounds.")
+        token_logit = vector[token_id]
+        log_normalizer = torch.logsumexp(vector, dim=0)
+        return float(torch.exp(token_logit - log_normalizer).item())
+
+    def _should_stop_greedy_proposal_early(self, *, proposal_logit_gap: float | None) -> bool:
+        if not self._uses_deterministic_greedy_verify():
+            return False
+        threshold = self.decode_config.proposal_logit_gap_threshold
+        if threshold is None:
+            return False
+        if proposal_logit_gap is None:
+            return False
+        return proposal_logit_gap < threshold
+
+    def _should_compute_greedy_proposal_logit_gap(
+        self,
+        *,
+        step_index: int,
+        is_last_proposal_token: bool,
+    ) -> bool:
+        if not self._uses_deterministic_greedy_verify():
+            return False
+        if self.decode_config.proposal_logit_gap_threshold is None:
+            return False
+        if is_last_proposal_token:
+            return False
+        return (step_index + 1) >= self.decode_config.proposal_logit_gap_start_step
+
+    def _resolve_round_mode(
+        self,
+        *,
+        draft_session: ModelSession,
+        remaining: int,
+        force_single_step_next_round: bool,
+        single_step_cooldown_remaining: int,
+        single_step_cooldown_reason: str | None,
+    ) -> tuple[str, str | None]:
+        if remaining <= 1:
+            return "speculative", None
+        if force_single_step_next_round:
+            return "single_step", "after_correction"
+        if single_step_cooldown_remaining > 0:
+            return "single_step", single_step_cooldown_reason
+        if self._should_use_round_start_single_step_logit_gap(draft_session.current_logits):
+            return "single_step", "round_start_logit_gap"
+        return "speculative", None
+
+    @profiled("decoder.round_start_logit_gap")
+    def _should_use_round_start_single_step_logit_gap(self, logits: torch.Tensor) -> bool:
+        if not self._uses_deterministic_greedy_verify():
+            return False
+        threshold = self.decode_config.round_single_step_logit_gap_threshold
+        if threshold is None:
+            return False
+        _, proposal_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(logits)
+        return proposal_logit_gap < threshold
+
+    def _should_start_zero_accept_cooldown(
+        self,
+        *,
+        consecutive_zero_accept_rounds: int,
+    ) -> bool:
+        threshold = self.decode_config.round_single_step_after_zero_accept_rounds
+        if threshold is None:
+            return False
+        return consecutive_zero_accept_rounds >= threshold
+
+    def _should_start_low_accept_cooldown(
+        self,
+        *,
+        consecutive_low_accept_rounds: int,
+    ) -> bool:
+        threshold = self.decode_config.round_single_step_after_low_accept_rounds
+        if threshold is None:
+            return False
+        return consecutive_low_accept_rounds >= threshold
+
+    def _is_low_accept_round(
+        self,
+        *,
+        all_accepted: bool,
+        accepted_count: int,
+    ) -> bool:
+        if all_accepted:
+            return False
+        return (
+            accepted_count
+            <= self.decode_config.round_single_step_low_accept_max_accepted_tokens
+        )
+
+    def _resolve_round_end_single_step_cooldown_reason(
+        self,
+        *,
+        consecutive_zero_accept_rounds: int,
+        consecutive_low_accept_rounds: int,
+    ) -> str | None:
+        if self._should_start_zero_accept_cooldown(
+            consecutive_zero_accept_rounds=consecutive_zero_accept_rounds
+        ):
+            return "zero_accept_cooldown"
+        if self._should_start_low_accept_cooldown(
+            consecutive_low_accept_rounds=consecutive_low_accept_rounds
+        ):
+            return "low_accept_cooldown"
+        return None
+
+    def _should_defer_target_token_after_commit(self) -> bool:
+        return (
+            self.decode_config.target_verify_mode == "cached_batched"
+            and self._uses_deterministic_greedy_verify()
+        )
+
+    def _initial_round_gamma(self) -> int:
+        return int(self.decode_config.gamma)
+
+    def _adaptive_gamma_bounds(self) -> tuple[int, int] | None:
+        if (
+            self.decode_config.adaptive_gamma_min is None
+            or self.decode_config.adaptive_gamma_max is None
+        ):
+            return None
+        return (
+            int(self.decode_config.adaptive_gamma_min),
+            int(self.decode_config.adaptive_gamma_max),
+        )
+
+    def _gamma_after_all_accepted(self, *, current_round_gamma: int) -> int:
+        bounds = self._adaptive_gamma_bounds()
+        if bounds is None:
+            return current_round_gamma
+        adaptive_min, adaptive_max = bounds
+        next_gamma = min(adaptive_max, current_round_gamma + 1)
+        return max(adaptive_min, next_gamma)
+
+    def _gamma_after_rejection(
+        self,
+        *,
+        current_round_gamma: int,
+        accepted_count: int,
+    ) -> int:
+        bounds = self._adaptive_gamma_bounds()
+        if bounds is None:
+            return current_round_gamma
+        adaptive_min, adaptive_max = bounds
+        next_gamma = max(adaptive_min, accepted_count + 1)
+        return min(adaptive_max, next_gamma)
+
+    def _prepare_target_cached_batched_round(
+        self,
+        *,
+        target_session: ModelSession,
+        proposed_ids: Sequence[int],
+        deferred_target_token_id: int | None,
+        metrics: MetricsTracker,
+    ) -> tuple[list[torch.Tensor], int, int | None, ModelSession, list[int]]:
+        verification_prefix_length = target_session.prefix_length
+        verification_session = (
+            target_session if target_session.supports_rewind else target_session.fork()
+        )
+        verification_leading_token_ids: list[int] = []
+        if deferred_target_token_id is None:
+            verification_ids = [int(token_id) for token_id in proposed_ids]
+            target_round_logits = [verification_session.current_logits]
+        else:
+            verification_prefix_length += 1
+            verification_leading_token_ids = [int(deferred_target_token_id)]
+            verification_ids = [
+                int(deferred_target_token_id),
+                *[int(token_id) for token_id in proposed_ids],
+            ]
+            target_round_logits = []
+
+        with profile_block("decoder.target_cached_batched_verify_call"):
+            target_round_logits.extend(verification_session.append_tokens(verification_ids))
+        metrics.record_target_call(
+            verification_session.append_tokens_call_count(verification_ids)
+        )
+        return (
+            target_round_logits,
+            verification_prefix_length,
+            None,
+            verification_session,
+            verification_leading_token_ids,
+        )
+
+    @profiled("decoder.advance_draft_after_single_step_accept")
+    def _advance_draft_session_after_single_step_accept(
+        self,
+        *,
+        proposal_session: ModelSession,
+        accepted_token_id: int,
+        metrics: MetricsTracker,
+    ) -> ModelSession:
+        with forward_breakdown_scope("draft.single_step_catchup_append_token"):
+            proposal_session.append_token(int(accepted_token_id))
+        metrics.record_draft_call()
+        return proposal_session
+
+    @profiled("decoder.advance_target_after_commit")
+    def _advance_target_session_after_commit(
+        self,
+        *,
+        target_session: ModelSession,
+        token_id: int,
+        deferred_target_token_id: int | None,
+        metrics: MetricsTracker,
+    ) -> tuple[ModelSession, int | None]:
+        # On the SmolLM2 cached-batched greedy path, repeated cross-round single-token
+        # appends drift. Defer the committed target token into the next round's batched
+        # verify continuation so the target path stays on the better-aligned multi-token
+        # cached append semantics.
+        if self._should_defer_target_token_after_commit():
+            return target_session, int(token_id)
+
+        target_session.append_token(token_id)
+        metrics.record_target_call()
+        return target_session, deferred_target_token_id
+
+    @profiled("decoder.advance_target_after_single_step_accept")
+    def _advance_target_session_after_single_step_accept(
+        self,
+        *,
+        target_session: ModelSession,
+        verification_session: ModelSession,
+        round_prefix_length: int,
+        target_round_logits: list[torch.Tensor] | None,
+        accepted_token_id: int,
+        deferred_target_token_id: int | None,
+        metrics: MetricsTracker,
+    ) -> tuple[ModelSession, int | None]:
+        if target_round_logits is not None:
+            committed_prefix_length = round_prefix_length + 1
+            committed_current_logits = target_round_logits[1]
+            if target_session.supports_rewind:
+                target_session.rewind(
+                    prefix_length=committed_prefix_length,
+                    current_logits=committed_current_logits,
+                )
+                return target_session, None
+            return verification_session, None
+        return self._advance_target_session_after_commit(
+            target_session=target_session,
+            token_id=accepted_token_id,
+            deferred_target_token_id=deferred_target_token_id,
+            metrics=metrics,
+        )
+
+    @profiled("decoder.commit_target_prefix_after_nonrewind_rejection")
+    def _commit_target_prefix_after_nonrewind_rejection(
+        self,
+        *,
+        target_session: ModelSession,
+        verification_session: ModelSession,
+        verification_leading_token_ids: Sequence[int],
+        accepted_token_ids: Sequence[int],
+        metrics: MetricsTracker,
+    ) -> ModelSession:
+        committed_token_ids = [
+            *[int(token_id) for token_id in verification_leading_token_ids],
+            *[int(token_id) for token_id in accepted_token_ids],
+        ]
+        if not committed_token_ids:
+            return target_session
+        with profile_block("decoder.target_nonrewind_replay_commit_call"):
+            target_session.append_tokens(committed_token_ids)
+        metrics.record_target_call(
+            target_session.append_tokens_call_count(committed_token_ids)
+        )
+        return target_session

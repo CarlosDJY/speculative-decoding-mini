@@ -1,0 +1,1139 @@
+from dataclasses import dataclass
+
+import pytest
+
+from specdec.adapters.toy import BigramModelAdapter, BigramModelSession
+from specdec.autoregressive import generate_autoregressive
+from specdec.config import DecodeConfig, SamplingConfig
+from specdec.decoder import SpeculativeDecoder
+
+
+def test_speculative_greedy_matches_target_only_greedy() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(gamma=2, max_new_tokens=4)
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    speculative_result = speculative.generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert speculative_result.generated_token_ids == baseline_ids
+    assert target.decode(baseline_ids) == "A B C <eos>"
+    assert any(trace.correction_token_id is not None for trace in speculative_result.round_traces)
+    assert all(
+        draw is None
+        for trace in speculative_result.round_traces
+        for draw in trace.uniform_draws
+    )
+
+
+def test_speculative_cached_batched_matches_target_only_greedy() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    speculative_result = speculative.generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert speculative_result.generated_token_ids == baseline_ids
+    assert any(trace.correction_token_id is not None for trace in speculative_result.round_traces)
+    assert all(
+        draw is None
+        for trace in speculative_result.round_traces
+        for draw in trace.uniform_draws
+    )
+
+
+def test_rejection_path_reuses_rewindable_draft_session() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    # Round 1 rejects on the second proposed token. The decoder now defers the
+    # final proposal append until after verify, so a rejected round does not spend
+    # an extra draft append on the token that never gets committed.
+    assert result.metrics.draft_model_calls == 4
+
+
+def test_non_rewindable_rejection_path_batches_draft_replay() -> None:
+    draft, target = _build_non_rewindable_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    # The non-rewindable path still replays accepted+correction tokens via one
+    # batched append_tokens(...) call, and it also benefits from deferring the
+    # final proposal append that would otherwise be wasted on rejection.
+    assert result.metrics.draft_model_calls == 4
+
+
+def test_cached_batched_greedy_supports_non_rewindable_target_via_replay_commit() -> None:
+    draft, target = _build_non_rewindable_target_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    speculative_result = speculative.generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert speculative_result.generated_token_ids == baseline_ids
+    assert speculative_result.metrics.target_model_calls >= 3
+
+
+def test_cached_batched_greedy_defers_target_commit_into_next_verify() -> None:
+    draft, target = _build_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    # The toy greedy path finishes in two speculative rounds, so the target work is:
+    # one initial session start plus one cached-batched verify per round.
+    assert result.metrics.target_model_calls == 3
+
+
+def test_all_accepted_greedy_batches_final_proposal_and_extra_draft_catchup() -> None:
+    draft, target = _build_identical_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    assert result.generated_token_ids == [0, 1, 2, 3]
+    # Round 1 accepts both proposal tokens, then batches the final proposal token
+    # plus the extra target token into one draft append_tokens(...) catch-up call.
+    assert result.metrics.draft_model_calls == 3
+
+
+def test_generate_without_trace_collection_preserves_tokens_and_metrics() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    with_traces = speculative.generate([], collect_traces=True)
+    without_traces = speculative.generate([], collect_traces=False)
+
+    assert with_traces.generated_token_ids == without_traces.generated_token_ids
+    assert with_traces.metrics == without_traces.metrics
+    assert without_traces.round_traces == []
+
+
+def test_final_budget_round_skips_unneeded_last_draft_append() -> None:
+    draft, target = _build_identical_models()
+    decode_config = DecodeConfig(gamma=4, max_new_tokens=1)
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    assert result.generated_token_ids == [0]
+    # One draft call is still needed to start the prefix session. The final
+    # proposed token no longer needs a trailing append when generation ends.
+    assert result.metrics.draft_model_calls == 1
+
+
+def test_draft_proposal_stops_early_after_eos() -> None:
+    draft, target = _build_immediate_eos_models()
+    decode_config = DecodeConfig(gamma=4, max_new_tokens=4)
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    assert result.generated_token_ids == [3]
+    assert result.metrics.stopped_by_eos is True
+    # Once the draft proposes EOS, the rest of the proposal chunk and the EOS
+    # append itself are unnecessary.
+    assert result.metrics.draft_model_calls == 1
+    assert len(result.round_traces) == 1
+    assert result.round_traces[0].draft_token_ids == [3]
+
+
+def test_greedy_proposal_logit_gap_threshold_shortens_rounds_without_breaking_correctness(
+) -> None:
+    draft, target = _build_models()
+    baseline_decode_config = DecodeConfig(
+        gamma=4,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    threshold_decode_config = DecodeConfig(
+        gamma=4,
+        proposal_logit_gap_threshold=1.0,
+        proposal_logit_gap_start_step=1,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    baseline_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=baseline_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    threshold_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=threshold_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=threshold_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert threshold_result.generated_token_ids == baseline_ids
+    assert threshold_result.generated_token_ids == baseline_result.generated_token_ids
+    assert threshold_result.metrics.draft_model_calls < baseline_result.metrics.draft_model_calls
+    assert all(len(trace.draft_token_ids) == 1 for trace in threshold_result.round_traces)
+    assert all(
+        0.0 < probability < 1.0
+        for trace in threshold_result.round_traces
+        for probability in trace.draft_token_probabilities
+    )
+
+
+def test_greedy_proposal_logit_gap_start_step_delays_early_stop_without_breaking_correctness(
+) -> None:
+    draft, target = _build_models()
+    immediate_decode_config = DecodeConfig(
+        gamma=4,
+        proposal_logit_gap_threshold=1.0,
+        proposal_logit_gap_start_step=1,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    delayed_decode_config = DecodeConfig(
+        gamma=4,
+        proposal_logit_gap_threshold=1.0,
+        proposal_logit_gap_start_step=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    immediate_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=immediate_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    delayed_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=delayed_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=delayed_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert delayed_result.generated_token_ids == baseline_ids
+    assert delayed_result.generated_token_ids == immediate_result.generated_token_ids
+    assert all(len(trace.draft_token_ids) == 1 for trace in immediate_result.round_traces)
+    assert any(len(trace.draft_token_ids) >= 2 for trace in delayed_result.round_traces)
+
+
+def test_greedy_proposal_logit_gap_skips_final_proposal_step_when_it_cannot_change_control_flow(
+) -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_logit_gap_threshold=1.0,
+        proposal_logit_gap_start_step=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    call_counter = {"count": 0}
+    original = decoder._greedy_token_id_and_logit_gap_from_logits
+
+    def wrapped(logits):
+        call_counter["count"] += 1
+        return original(logits)
+
+    decoder._greedy_token_id_and_logit_gap_from_logits = wrapped  # type: ignore[method-assign]
+    result = decoder.generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert call_counter["count"] == 0
+
+
+def test_round_single_step_logit_gap_gating_preserves_correctness_and_marks_traces() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_logit_gap_threshold=1.0,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert result.metrics.single_step_rounds >= 1
+    assert result.metrics.single_step_rounds_from_logit_gap >= 1
+    assert result.round_traces[0].round_mode == "single_step"
+    assert result.round_traces[0].gating_reason == "round_start_logit_gap"
+    assert all(
+        trace.extra_token_id is None
+        for trace in result.round_traces
+        if trace.round_mode == "single_step"
+    )
+
+
+def test_round_single_step_after_correction_uses_next_conservative_round() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_after_correction=True,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert result.metrics.single_step_rounds == 1
+    assert result.metrics.single_step_rounds_after_correction == 1
+    assert result.round_traces[1].round_mode == "single_step"
+    assert result.round_traces[1].gating_reason == "after_correction"
+    assert result.round_traces[1].extra_token_id is None
+
+
+def test_zero_accept_cooldown_gating_preserves_correctness_and_reduces_draft_work() -> None:
+    draft, target = _build_zero_accept_models()
+    baseline_decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    cooldown_decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_after_zero_accept_rounds=1,
+        round_single_step_cooldown_rounds=1,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    baseline_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=baseline_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    cooldown_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=cooldown_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=cooldown_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert cooldown_result.generated_token_ids == baseline_ids
+    assert cooldown_result.metrics.single_step_rounds_from_zero_accept_cooldown >= 1
+    assert cooldown_result.metrics.draft_model_calls < baseline_result.metrics.draft_model_calls
+    assert any(
+        trace.gating_reason == "zero_accept_cooldown"
+        for trace in cooldown_result.round_traces
+    )
+
+
+def test_low_accept_cooldown_gating_preserves_correctness_and_reduces_draft_work() -> None:
+    draft, target = _build_low_accept_models()
+    baseline_decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    cooldown_decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_after_low_accept_rounds=1,
+        round_single_step_low_accept_max_accepted_tokens=1,
+        round_single_step_cooldown_rounds=1,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    baseline_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=baseline_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    cooldown_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=cooldown_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=cooldown_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert cooldown_result.generated_token_ids == baseline_ids
+    assert cooldown_result.metrics.single_step_rounds_from_low_accept_cooldown >= 1
+    assert cooldown_result.metrics.draft_model_calls <= baseline_result.metrics.draft_model_calls
+    assert any(
+        trace.gating_reason == "low_accept_cooldown"
+        for trace in cooldown_result.round_traces
+    )
+
+
+def test_proposal_logit_gap_threshold_requires_greedy_sampling() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_logit_gap_threshold=0.2,
+        max_new_tokens=4,
+    )
+    sampling_config = SamplingConfig(strategy="multinomial")
+
+    with pytest.raises(ValueError, match="greedy sampling"):
+        SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_round_single_step_logit_gap_threshold_requires_greedy_sampling() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_logit_gap_threshold=0.2,
+        max_new_tokens=4,
+    )
+    sampling_config = SamplingConfig(strategy="multinomial")
+
+    with pytest.raises(ValueError, match="round_single_step_logit_gap_threshold"):
+        SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_zero_accept_cooldown_requires_greedy_sampling() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_after_zero_accept_rounds=1,
+        max_new_tokens=4,
+    )
+    sampling_config = SamplingConfig(strategy="multinomial")
+
+    with pytest.raises(ValueError, match="round_single_step_after_zero_accept_rounds"):
+        SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_low_accept_cooldown_requires_greedy_sampling() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_after_low_accept_rounds=1,
+        max_new_tokens=4,
+    )
+    sampling_config = SamplingConfig(strategy="multinomial")
+
+    with pytest.raises(ValueError, match="round_single_step_after_low_accept_rounds"):
+        SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_round_single_step_logit_gap_threshold_is_blocked_on_hf_cached_batched_path(
+    monkeypatch,
+) -> None:
+    import specdec.decoder as decoder_module
+
+    draft, target = _build_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        round_single_step_logit_gap_threshold=1.0,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    monkeypatch.setattr(decoder_module, "HFModelAdapter", BatchedCountBigramAdapter)
+
+    with pytest.raises(ValueError, match="HF cached-batched path"):
+        decoder_module.SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=sampling_config,
+            seed=7,
+        )
+
+
+def test_all_accepted_continue_uses_one_batched_draft_catchup_call() -> None:
+    draft, target = _build_identical_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=1,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    assert result.generated_token_ids == [0, 1, 2, 3]
+    # Round 1 continues after the extra token, so deterministic greedy catch-up
+    # should use one batched append_tokens([last_proposed, extra]) call instead
+    # of two single-token appends. Round 2 ends at the budget tail and skips
+    # catch-up entirely.
+    assert result.metrics.draft_model_calls == 2
+
+
+def test_all_accepted_extra_budget_tail_skips_draft_catchup() -> None:
+    draft, target = _build_identical_batched_count_models()
+    decode_config = DecodeConfig(
+        gamma=1,
+        max_new_tokens=2,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate([])
+
+    assert result.generated_token_ids == [0, 1]
+    # The extra token fills the remaining generation budget, so the draft session
+    # is never read again and the deferred catch-up work can be skipped entirely.
+    assert result.metrics.draft_model_calls == 1
+
+
+def test_adaptive_gamma_all_accepted_reduces_target_rounds() -> None:
+    draft, target = _build_long_identical_batched_count_models()
+    sampling_config = SamplingConfig(strategy="greedy")
+    fixed_decode_config = DecodeConfig(
+        gamma=1,
+        max_new_tokens=8,
+        target_verify_mode="cached_batched",
+    )
+    adaptive_decode_config = DecodeConfig(
+        gamma=1,
+        adaptive_gamma_min=1,
+        adaptive_gamma_max=3,
+        max_new_tokens=8,
+        target_verify_mode="cached_batched",
+    )
+
+    fixed_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=fixed_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    adaptive_result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=adaptive_decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+
+    assert adaptive_result.generated_token_ids == fixed_result.generated_token_ids
+    assert adaptive_result.metrics.target_model_calls < fixed_result.metrics.target_model_calls
+
+
+def _build_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.70, 0.20, 0.10, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.80, 0.10, 0.00],
+            "B": [0.10, 0.10, 0.70, 0.10],
+            "C": [0.00, 0.00, 0.00, 1.00],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="target",
+    )
+    draft = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.60, 0.25, 0.15, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.20, 0.70, 0.00],
+            "B": [0.20, 0.20, 0.50, 0.10],
+            "C": [0.00, 0.00, 0.10, 0.90],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="draft",
+    )
+    return draft, target
+
+
+def _build_identical_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-identical",
+    )
+    draft = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-identical",
+    )
+    return draft, target
+
+
+def _build_immediate_eos_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.0, 0.0, 0.0, 1.0],
+        transition_probabilities={
+            "A": [0.0, 0.0, 0.0, 1.0],
+            "B": [0.0, 0.0, 0.0, 1.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-immediate-eos",
+    )
+    draft = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.0, 0.0, 0.0, 1.0],
+        transition_probabilities={
+            "A": [0.0, 0.0, 0.0, 1.0],
+            "B": [0.0, 0.0, 0.0, 1.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-immediate-eos",
+    )
+    return draft, target
+
+
+def _build_zero_accept_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-zero-accept",
+    )
+    draft = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.0, 1.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 0.0, 1.0, 0.0],
+            "B": [1.0, 0.0, 0.0, 0.0],
+            "C": [0.0, 1.0, 0.0, 0.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-zero-accept",
+    )
+    return draft, target
+
+
+def _build_low_accept_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-low-accept",
+    )
+    draft = BigramModelAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 0.0, 1.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [1.0, 0.0, 0.0, 0.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-low-accept",
+    )
+    return draft, target
+
+
+@dataclass
+class BatchedCountBigramSession(BigramModelSession):
+    def fork(self) -> "BatchedCountBigramSession":
+        return BatchedCountBigramSession(
+            adapter=self.adapter,
+            _prefix_token_ids=list(self._prefix_token_ids),
+            _current_logits=self._current_logits.clone(),
+        )
+
+    def append_tokens_call_count(self, token_ids) -> int:
+        return int(bool(list(token_ids)))
+
+
+@dataclass
+class BatchedCountBigramAdapter(BigramModelAdapter):
+    def start_session(self, prefix_token_ids):
+        prefix = [int(token_id) for token_id in prefix_token_ids]
+        return BatchedCountBigramSession(
+            adapter=self,
+            _prefix_token_ids=prefix,
+            _current_logits=self._compute_next_token_logits(prefix),
+        )
+
+
+def _build_batched_count_models() -> tuple[BatchedCountBigramAdapter, BatchedCountBigramAdapter]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.70, 0.20, 0.10, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.80, 0.10, 0.00],
+            "B": [0.10, 0.10, 0.70, 0.10],
+            "C": [0.00, 0.00, 0.00, 1.00],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="target-batched-count",
+    )
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.60, 0.25, 0.15, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.20, 0.70, 0.00],
+            "B": [0.20, 0.20, 0.50, 0.10],
+            "C": [0.00, 0.00, 0.10, 0.90],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="draft-batched-count",
+    )
+    return draft, target
+
+
+def _build_identical_batched_count_models() -> tuple[
+    BatchedCountBigramAdapter,
+    BatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-identical-batched-count",
+    )
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-identical-batched-count",
+    )
+    return draft, target
+
+
+def _build_identical_batched_count_models() -> tuple[
+    BatchedCountBigramAdapter,
+    BatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="target-identical-batched-count",
+    )
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[1.0, 0.0, 0.0, 0.0],
+        transition_probabilities={
+            "A": [0.0, 1.0, 0.0, 0.0],
+            "B": [0.0, 0.0, 1.0, 0.0],
+            "C": [0.0, 0.0, 0.0, 1.0],
+            "<eos>": [0.0, 0.0, 0.0, 1.0],
+        },
+        eos_token="<eos>",
+        name="draft-identical-batched-count",
+    )
+    return draft, target
+
+
+@dataclass
+class NonRewindableBatchedCountBigramSession(BatchedCountBigramSession):
+    @property
+    def supports_rewind(self) -> bool:
+        return False
+
+    def fork(self) -> "NonRewindableBatchedCountBigramSession":
+        return NonRewindableBatchedCountBigramSession(
+            adapter=self.adapter,
+            _prefix_token_ids=list(self._prefix_token_ids),
+            _current_logits=self._current_logits.clone(),
+        )
+
+
+@dataclass
+class NonRewindableBatchedCountBigramAdapter(BatchedCountBigramAdapter):
+    def start_session(self, prefix_token_ids):
+        prefix = [int(token_id) for token_id in prefix_token_ids]
+        return NonRewindableBatchedCountBigramSession(
+            adapter=self,
+            _prefix_token_ids=prefix,
+            _current_logits=self._compute_next_token_logits(prefix),
+        )
+
+
+def _build_non_rewindable_batched_count_models() -> tuple[
+    NonRewindableBatchedCountBigramAdapter,
+    BatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.70, 0.20, 0.10, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.80, 0.10, 0.00],
+            "B": [0.10, 0.10, 0.70, 0.10],
+            "C": [0.00, 0.00, 0.00, 1.00],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="target-batched-count",
+    )
+    draft = NonRewindableBatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.60, 0.25, 0.15, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.20, 0.70, 0.00],
+            "B": [0.20, 0.20, 0.50, 0.10],
+            "C": [0.00, 0.00, 0.10, 0.90],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="draft-non-rewindable-batched-count",
+    )
+    return draft, target
+
+
+def _build_non_rewindable_target_batched_count_models() -> tuple[
+    BatchedCountBigramAdapter,
+    NonRewindableBatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "<eos>"]
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.60, 0.25, 0.15, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.20, 0.70, 0.00],
+            "B": [0.20, 0.20, 0.50, 0.10],
+            "C": [0.00, 0.00, 0.10, 0.90],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="draft-batched-count",
+    )
+    target = NonRewindableBatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=[0.70, 0.20, 0.10, 0.00],
+        transition_probabilities={
+            "A": [0.10, 0.80, 0.10, 0.00],
+            "B": [0.10, 0.10, 0.70, 0.10],
+            "C": [0.00, 0.00, 0.00, 1.00],
+            "<eos>": [0.00, 0.00, 0.00, 1.00],
+        },
+        eos_token="<eos>",
+        name="target-non-rewindable-batched-count",
+    )
+    return draft, target
+
+
+def _build_long_identical_batched_count_models() -> tuple[
+    BatchedCountBigramAdapter,
+    BatchedCountBigramAdapter,
+]:
+    vocabulary = ["A", "B", "C", "D", "E", "F", "G", "H", "<eos>"]
+    transition_probabilities = {
+        "A": [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "B": [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "C": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "D": [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        "E": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        "F": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "G": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "H": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        "<eos>": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    }
+    start_probabilities = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    target = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=start_probabilities,
+        transition_probabilities=transition_probabilities,
+        eos_token="<eos>",
+        name="target-long-identical-batched-count",
+    )
+    draft = BatchedCountBigramAdapter.from_probabilities(
+        vocabulary=vocabulary,
+        start_probabilities=start_probabilities,
+        transition_probabilities=transition_probabilities,
+        eos_token="<eos>",
+        name="draft-long-identical-batched-count",
+    )
+    return draft, target

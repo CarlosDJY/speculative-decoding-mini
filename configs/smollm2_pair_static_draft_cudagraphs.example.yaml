@@ -1,0 +1,67 @@
+runtime: transformers
+
+# Static-cache + compiled draft config:
+# - keep the target path on the current validated dynamic-cache implementation
+# - switch only the smaller draft model to StaticCache
+# - use `torch.compile` on the draft path with `cudagraphs`
+# - keep `compile_mode: null` because this backend errors on this local torch build
+#   if a non-null mode is forwarded
+
+draft_model:
+  model_name: HuggingFaceTB/SmolLM2-135M
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  # Experimental draft runtime shaping knobs:
+  # If you enable quantization, keep compile_enabled: false for now.
+  # max_decoder_layers: 12
+  # quantization: bitsandbytes_8bit
+  cache_implementation: static
+  # Omit max_cache_len to fall back to model.config.max_position_embeddings.
+  # Set it explicitly if you want a tighter KV budget for short prompts.
+  # max_cache_len: 512
+  compile_enabled: true
+  compile_fullgraph: false
+  compile_dynamic: null
+  compile_backend: cudagraphs
+  compile_mode: null
+
+target_model:
+  model_name: HuggingFaceTB/SmolLM2-1.7B
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: dynamic
+
+decode:
+  gamma: 2
+  # Optional greedy-only heuristic:
+  # if the draft top1-top2 logit gap falls below this threshold, end the current
+  # proposal round early instead of continuing the lookahead chunk. Use
+  # proposal_logit_gap_start_step to delay this check until a later proposal depth.
+  # proposal_logit_gap_threshold: null
+  # proposal_logit_gap_start_step: 2
+  # Optional round-level conservative fallback:
+  # round_single_step_after_correction: true
+  # Optional stricter cooldown:
+  # if speculative rounds repeatedly accept very few draft tokens, temporarily
+  # fall back to single-step rounds. This is correctness-safe because it only
+  # changes round sizing, not verify/correction semantics.
+  # round_single_step_after_low_accept_rounds: 1
+  # round_single_step_low_accept_max_accepted_tokens: 1
+  # round_single_step_cooldown_rounds: 1
+  # Experimental on the maintained HF cached-batched real-model path:
+  # round_single_step_logit_gap_threshold: 1.0
+  # Keep it off for now because it is not yet correctness-safe there.
+  max_new_tokens: 64
+  stop_on_eos: true
+  target_verify_mode: cached_batched
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

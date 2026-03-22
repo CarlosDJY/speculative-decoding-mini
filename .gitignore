@@ -1,0 +1,27 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local envs and editor files
+.venv/
+.idea/
+.vscode/
+
+# OS noise
+Thumbs.db
+Desktop.ini
+
+# Large local artifacts
+outputs/
+checkpoints/
+downloads/

@@ -1,0 +1,373 @@
+# Progress Log
+
+> Note:
+> This file was accidentally truncated on `2026-03-22` during documentation work and
+> has been reconstructed in condensed form from:
+> - `.codex/research/findings.md`
+> - `.codex/logs/kv_cache_progress.md`
+> - `.codex/research/development_retrospective_20260321.md`
+> - `.codex/research/development_retrospective_20260321_performance_followup.md`
+> - `.codex/research/development_retrospective_20260322_runtime_deep_dive.md`
+>
+> The goal of this rebuilt file is to restore a usable session-level map of the
+> project. The most detailed primary research history remains in `findings.md` and
+> the retrospective documents.
+
+## Session: 2026-03-20 / 2026-03-21 Planning, Requirements, And Scaffold
+
+### Actions taken
+- Established the project goal:
+  - build a maintainable, testable, learning-oriented Speculative Decoding Mini
+    implementation
+- Chose a file-based working style under `.codex/`:
+  - `.codex/plans/task_plan.md`
+  - `.codex/research/findings.md`
+  - `.codex/logs/progress.md`
+- Set the initial engineering direction:
+  - correctness first
+  - software engineering quality first
+  - keep the implementation modular rather than notebook-style
+- Designed the initial module layout:
+  - `adapters`
+  - `sampling`
+  - `decoder`
+  - `metrics`
+  - `autoregressive`
+  - `cli`
+
+### Outcome
+- The repo stopped being an empty placeholder and gained a stable engineering frame.
+- The persistent planning/research/progress workflow was established from the start.
+
+## Session: 2026-03-21 Conda Environment And CUDA Baseline
+
+### Actions taken
+- Created the `specdec` conda environment.
+- Installed CUDA PyTorch rather than CPU-only PyTorch.
+- Added reproducible env files:
+  - `environment.yml`
+  - `scripts/create_env.ps1`
+- Validated that CUDA was visible from the environment.
+
+### Issues encountered
+- Fresh conda runs were polluted by user-site packages.
+- The fix was to use:
+  - `PYTHONNOUSERSITE=1`
+  - and later prefer direct env executables over `conda run` for repeated commands
+
+### Outcome
+- A stable Windows development environment was established.
+
+## Session: 2026-03-21 Core Algorithm And Toy Backend
+
+### Actions taken
+- Implemented the core speculative decoding loop:
+  - draft propose
+  - target verify
+  - accept / reject
+  - correction
+  - all-accept continuation
+- Added unified sampling handling for:
+  - `greedy`
+  - `multinomial`
+- Added a toy adapter path:
+  - `BigramModelAdapter`
+- Added early tests to lock correctness on the toy path.
+
+### Outcome
+- The algorithm was validated in a controllable environment before real-model
+  complexity was introduced.
+
+## Session: 2026-03-21 Hugging Face Real-Model Path And Qwen First Pass
+
+### Actions taken
+- Added `HFModelAdapter`.
+- Added YAML-driven real-model config loading.
+- Added CLI support for config-based runs.
+- Downloaded and ran the first real Qwen pair:
+  - draft:
+    - `Qwen/Qwen3.5-0.8B-Base`
+  - target:
+    - `Qwen/Qwen3.5-2B-Base`
+
+### Outcome
+- The project reached a real-model speculative decoding run end-to-end.
+- The first benchmark showed:
+  - target calls were reduced
+  - but speculative wall-clock was still slower than target-only
+
+### Key lesson
+- Reducing target calls alone was not enough without a better runtime path.
+
+## Session: 2026-03-21 Session-Based KV Cache Foundation
+
+### Actions taken
+- Reworked the adapter layer around persistent sessions.
+- Added session abstractions for:
+  - toy backend
+  - Hugging Face backend
+- Switched target-only generation to a persistent session.
+- Switched speculative decoding to:
+  - keep a committed target session
+  - use forked draft sessions for lookahead
+
+### Verification
+- `ruff check src/specdec tests`
+  - passed
+- `pytest tests`
+  - passed
+
+### Outcome
+- Full-prefix recomputation was eliminated from the maintained real-model path.
+- This became the base for all later cache-aware work.
+
+## Session: 2026-03-21 Qwen Cache Probe And SmolLM2 Pivot
+
+### Actions taken
+- Probed cache-alignment behavior on Qwen and SmolLM2.
+- Added reusable cache probing utilities and CLI support.
+- Added SmolLM2 pair configs:
+  - `HuggingFaceTB/SmolLM2-135M`
+  - `HuggingFaceTB/SmolLM2-1.7B`
+
+### Main finding
+- On the tested `transformers` route:
+  - Qwen did not hold the required cached multi-token verify alignment
+  - SmolLM2 did
+
+### Outcome
+- The maintained real-model line pivoted from Qwen to SmolLM2 for the
+  attention-only cached-batched verification track.
+
+## Session: 2026-03-21 Cached-Batched Verify, Exact Baseline, And Greedy Recovery
+
+### Actions taken
+- Added `decode.target_verify_mode` with:
+  - `incremental`
+  - `cached_batched`
+- Added session rewind support where available.
+- Switched the target-only reference for cached-batched comparisons to:
+  - `exact_full_forward`
+- Separated greedy into a deterministic verify/correct path:
+  - accept iff `draft_token == argmax(target_logits)`
+  - reject by emitting `argmax(target_logits)`
+
+### Outcome
+- Exact correctness was restored on the maintained SmolLM2 path.
+- A correctness-safe comparison framework for benchmark work was established.
+
+### Landmark artifact
+- `outputs/benchmarks/benchmark_20260321_174354.json`
+
+## Session: 2026-03-21 Profiling Infrastructure And First Runtime Attribution
+
+### Actions taken
+- Added decorator-based profiling instrumentation.
+- Recorded:
+  - call counts
+  - total wall time
+  - self wall time
+- Added profiling hooks across:
+  - decoder
+  - autoregressive path
+  - HF forward/session hot paths
+- Added CLI profiling entrypoints.
+
+### Main finding
+- Wall-clock was overwhelmingly dominated by model forward time.
+- The bottleneck was not trace bookkeeping or generic Python control flow.
+
+### Outcome
+- Performance work became evidence-driven rather than guess-driven.
+
+## Session: 2026-03-21 Draft Replay Optimization
+
+### Actions taken
+- Removed unnecessary committed-draft replay after rejection where proposal-side
+  cached state could be reused.
+- Reused proposal session state more aggressively on rejection recovery.
+
+### Outcome
+- Draft calls and total forwards dropped materially.
+- Rejection recovery stopped being a major avoidable tax.
+
+## Session: 2026-03-21 Deferred Target Token
+
+### Actions taken
+- Changed target commit handling so the final committed target token is deferred into
+  the next batched verify round instead of being materialized immediately at round end.
+
+### Main measured effect
+- `target_model_calls` dropped:
+  - `32 -> 17`
+- The target refresh bucket largely disappeared from the hot-path profile.
+
+### Outcome
+- Target refresh stopped being the main performance problem.
+- The dominant remaining problem shifted even more clearly to draft proposal runtime.
+
+### Representative artifacts
+- `outputs/benchmarks/benchmark_20260321_183847.json`
+- `outputs/benchmarks/benchmark_20260321_184026.json`
+- `outputs/profiles/profile_20260321_184159.json`
+
+## Session: 2026-03-21 / 2026-03-22 Compile And HF-Native Runtime Deep Dive
+
+### Actions taken
+- Connected compile-related config surface into the HF adapter.
+- Investigated:
+  - `cudagraphs`
+  - `aot_eager`
+  - `inductor`
+- Added `torch.compiler.cudagraph_mark_step_begin()` where needed.
+- Verified the current native Windows environment behavior carefully.
+
+### Main findings
+- On this machine, the maintained compiled draft path became:
+  - `static cache + cudagraphs`
+- `inductor + Triton` on native Windows remained blocked.
+- Compile-path behavior needed to be treated as a real engineering compatibility
+  problem, not just a benchmark switch.
+
+### Outcome
+- The maintained HF-native compiled draft line stabilized around `cudagraphs`.
+
+## Session: 2026-03-22 Target And Draft Runtime Decomposition
+
+### Actions taken
+- Extended profiling from whole wrapper calls down into:
+  - `prepare`
+  - `cache_position`
+  - `forward`
+  - `materialize_logits`
+  - `commit`
+- Added deeper runtime probes for:
+  - compiled draft single-token decode
+  - shadow eager decode
+  - direct compiled forward handles
+
+### Main findings
+- Wrapper-level overhead is negligible compared with forward time.
+- The dominant cost is inside the model forward itself, especially decoder layers.
+- The thin single-token cudagraphs specialization has almost no headroom left over
+  the generic compiled path on this stack.
+
+### Representative artifact
+- `outputs/analyses/draft_cudagraphs_thin_vs_generic_probe_20260322_072218.json`
+
+## Session: 2026-03-22 Call-Shape Optimization And Interleaved Benchmarking
+
+### Actions taken
+- Continued reducing unnecessary draft single-token calls.
+- Added interleaved same-process compare flows to reduce benchmark noise.
+- Explored proposal-policy shaping via lighter confidence signals.
+
+### Main findings
+- Some proposal-policy tuning helps, but only within a narrow band.
+- Pushing thresholds harder eventually trades too much target work back in.
+
+### Representative artifact
+- `outputs/analyses/logit_gap_threshold_sweep_interleaved_20260322_072506.json`
+
+## Session: 2026-03-22 Round-Level Gating And Draft Runtime Shaping
+
+### Actions taken
+- Added correctness-safe round-level conservative controls:
+  - `round_single_step_after_correction`
+  - `round_single_step_after_low_accept_rounds`
+  - `round_single_step_low_accept_max_accepted_tokens`
+- Added draft runtime-shaping surface:
+  - `max_decoder_layers`
+  - `quantization`
+- Added config and benchmark metadata support for these controls.
+
+### Main findings
+- Low-accept cooldown is correctness-safe but net-negative on the maintained
+  real-model path.
+- A stricter logit-gap based round-level gating path is not correctness-safe enough
+  on the maintained HF cached-batched real-model route and is therefore blocked there.
+
+### Representative artifacts
+- `outputs/analysis/round_trace_summary_latest.json`
+- `outputs/analysis/low_accept_compare_20260322_084815.json`
+- `outputs/benchmarks/round_gating_sanity_20260322_075149.json`
+- `outputs/benchmarks/round_gating_sanity_postfix_20260322_075448.json`
+
+## Session: 2026-03-22 Quantization Follow-Up
+
+### Actions taken
+- Installed and tested `bitsandbytes`.
+- Probed quantized draft loading in several maintained-stack variants.
+- Added a config guard against:
+  - `compile_enabled=true` with non-null `quantization`
+
+### Main findings
+- Quantized draft loading can succeed on this machine.
+- But on the maintained native Windows HF stack, draft-side bitsandbytes
+  quantization is strongly net-negative for wall-clock.
+
+### Representative artifacts
+- `outputs/analysis/quantization_probe_latest.json`
+- `outputs/analysis/quantization_compare_20260322_085258.json`
+
+## Session: 2026-03-22 ONNX Draft Spike
+
+### Actions taken
+- Installed `onnxruntime-gpu==1.22.0`.
+- Added an experimental `ONNXModelAdapter`.
+- Added CLI support:
+  - `python -m specdec.cli onnx-draft-spike ...`
+- Added ONNX adapter tests.
+- Evaluated ONNX quantized draft graphs from:
+  - `onnx-community/SmolLM2-135M-ONNX`
+
+### Main findings
+- The ONNX draft route is architecturally compatible with the existing decoder core.
+- Some ONNX draft graphs show attractive microbenchmark behavior.
+- But end-to-end speculative wall-clock still loses because draft quality/acceptance
+  degrades enough to erase the primitive-level speed win.
+
+### Outcome
+- ONNX remains a useful spike and research branch, but not the maintained mainline.
+
+## Session: 2026-03-22 Retrospective Chain
+
+### Actions taken
+- Wrote and maintained a retrospective chain that now includes:
+  - `.codex/research/development_retrospective_20260321.md`
+  - `.codex/research/development_retrospective_20260321_performance_followup.md`
+  - `.codex/research/development_retrospective_20260322_runtime_deep_dive.md`
+  - `.codex/research/development_retrospective_20260322_system_followup.md`
+
+### Outcome
+- The project now has a learning-oriented documentary trail from:
+  - initial scaffold
+  - through correctness recovery
+  - through runtime deep dives
+  - into late-stage system-level experiments and spike evaluation
+
+## Current Mainline Snapshot
+
+- draft model:
+  - `HuggingFaceTB/SmolLM2-135M`
+- target model:
+  - `HuggingFaceTB/SmolLM2-1.7B`
+- draft runtime:
+  - `static cache + cudagraphs`
+- target runtime:
+  - `dynamic cache + cached_batched`
+- target-only reference kernel:
+  - `exact_full_forward`
+- greedy behavior:
+  - deterministic verify/correct path
+
+## Current Honest Status
+
+- Correctness on the maintained path is clear and stable.
+- Benchmark methodology is much more trustworthy than earlier in the project.
+- The main bottlenecks are now well understood.
+- Speculative decoding still has not yet achieved a stable, clear wall-clock win over
+  target-only on the maintained HF-native line.
+- The remaining problem is no longer “we do not know where time goes,” but rather:
+  - how to trade off draft cost, target verify cost, acceptance quality, and
+    engineering maintainability well enough to win end-to-end.

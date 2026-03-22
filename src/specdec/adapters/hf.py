@@ -1,0 +1,790 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import inspect
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import cache, wraps
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+
+from ..config import HFModelConfig
+from ..profiling import profile_block, profiled
+from .base import ModelAdapter, ModelSession
+
+try:
+    from transformers import (
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        BitsAndBytesConfig,
+        CompileConfig,
+        StaticCache,
+    )
+except ImportError:  # pragma: no cover - optional until env is installed
+    AutoModelForCausalLM = None
+    AutoTokenizer = None
+    BitsAndBytesConfig = None
+    CompileConfig = None
+    StaticCache = None
+
+
+_MODEFUL_TORCH_COMPILE_BACKENDS = frozenset({"inductor"})
+
+
+class _CudagraphsSingleTokenDecodeForward:
+    def __init__(self, *, model: Any, generic_forward: Any, thin_forward: Any) -> None:
+        self._model = model
+        self._generic_forward = generic_forward
+        self._thin_forward = thin_forward
+        self._mark_step_begin = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
+        self._thin_forward_failed = False
+        self._multi_token_forward_by_token_count: dict[int, Any] = {}
+        self._multi_token_forward_failed_token_counts: set[int] = set()
+
+    def __call__(self, **kwargs: Any) -> Any:
+        with profile_block("hf.cudagraphs_decode.check_fast_path"):
+            can_use_thin_path = (
+                not self._thin_forward_failed and _can_use_thin_cudagraphs_kwargs(kwargs)
+            )
+            multi_token_count = _resolve_static_cudagraphs_multi_token_count(kwargs)
+        if not can_use_thin_path:
+            if (
+                multi_token_count is None
+                or multi_token_count in self._multi_token_forward_failed_token_counts
+            ):
+                return self._call_generic_or_eager(**kwargs)
+            return self._call_multi_token_forward(
+                token_count=multi_token_count,
+                kwargs=kwargs,
+            )
+
+        if self._mark_step_begin is not None:
+            with profile_block("hf.cudagraphs_decode.mark_step_begin"):
+                self._mark_step_begin()
+        try:
+            with profile_block("hf.cudagraphs_decode.thin_forward", synchronize_cuda=True):
+                logits, past_key_values = self._thin_forward(
+                    kwargs["input_ids"],
+                    kwargs["past_key_values"],
+                    kwargs["cache_position"],
+                )
+        except Exception:
+            # This fast path is an optimization only. If a model/runtime combo rejects
+            # the narrower compiled decode-step callable, fall back to the already
+            # validated generic cudagraphs wrapper.
+            self._thin_forward_failed = True
+            with profile_block("hf.cudagraphs_decode.generic_forward", synchronize_cuda=True):
+                return self._generic_forward(**kwargs)
+
+        with profile_block("hf.cudagraphs_decode.wrap_outputs"):
+            return SimpleNamespace(
+                logits=logits,
+                past_key_values=past_key_values,
+            )
+
+    def _call_multi_token_forward(self, *, token_count: int, kwargs: dict[str, Any]) -> Any:
+        thin_forward = self._multi_token_forward_by_token_count.get(token_count)
+        if thin_forward is None:
+            with profile_block("hf.cudagraphs_decode.build_multi_token_forward"):
+                thin_forward = _build_multi_token_cudagraphs_decode_forward(
+                    self._model,
+                    token_count=token_count,
+                )
+            self._multi_token_forward_by_token_count[token_count] = thin_forward
+
+        if self._mark_step_begin is not None:
+            with profile_block("hf.cudagraphs_decode.mark_step_begin"):
+                self._mark_step_begin()
+        try:
+            with profile_block("hf.cudagraphs_decode.multi_token_forward", synchronize_cuda=True):
+                logits, past_key_values = thin_forward(
+                    kwargs["input_ids"],
+                    kwargs["past_key_values"],
+                    kwargs["cache_position"],
+                    kwargs.get("logits_to_keep"),
+                )
+        except Exception:
+            self._multi_token_forward_failed_token_counts.add(token_count)
+            return self._call_generic_or_eager(**kwargs)
+
+        with profile_block("hf.cudagraphs_decode.wrap_outputs"):
+            return SimpleNamespace(
+                logits=logits,
+                past_key_values=past_key_values,
+            )
+
+    def _call_generic_or_eager(self, **kwargs: Any) -> Any:
+        try:
+            with profile_block("hf.cudagraphs_decode.generic_forward", synchronize_cuda=True):
+                return self._generic_forward(**kwargs)
+        except Exception:
+            with profile_block("hf.cudagraphs_decode.eager_forward", synchronize_cuda=True):
+                return self._model(**kwargs)
+
+
+def resolve_cudagraphs_decode_probe_handles(forward_call: Any) -> dict[str, Any] | None:
+    if not isinstance(forward_call, _CudagraphsSingleTokenDecodeForward):
+        return None
+    return {
+        "generic_forward": forward_call._generic_forward,
+        "thin_forward": forward_call._thin_forward,
+        "mark_step_begin": forward_call._mark_step_begin,
+    }
+
+
+@dataclass
+class HFModelSession(ModelSession):
+    model: Any
+    _device: torch.device
+    _prefix_token_ids: list[int]
+    _past_key_values: Any
+    _current_logits: torch.Tensor
+    _cache_implementation: str
+    _max_cache_len: int | None
+    _next_cache_position: int
+    _compiled_forward: Any | None
+
+    @property
+    def prefix_token_ids(self) -> Sequence[int]:
+        return self._prefix_token_ids
+
+    @property
+    def current_logits(self) -> torch.Tensor:
+        return self._current_logits
+
+    @property
+    def supports_rewind(self) -> bool:
+        return hasattr(self._past_key_values, "crop") and not _is_static_cache(
+            self._past_key_values
+        )
+
+    @profiled("hf.session.fork")
+    def fork(self) -> HFModelSession:
+        return HFModelSession(
+            model=self.model,
+            _device=self._device,
+            _prefix_token_ids=list(self._prefix_token_ids),
+            _past_key_values=copy.deepcopy(self._past_key_values),
+            _current_logits=self._current_logits.clone(),
+            _cache_implementation=self._cache_implementation,
+            _max_cache_len=self._max_cache_len,
+            _next_cache_position=self._next_cache_position,
+            _compiled_forward=self._compiled_forward,
+        )
+
+    @profiled("hf.session.append_token")
+    def append_token(self, token_id: int) -> torch.Tensor:
+        with profile_block("hf.session.append_token.prepare"):
+            normalized_token_id = int(token_id)
+            input_ids = prepare_input_ids(self._device, [normalized_token_id])
+        with profile_block("hf.session.append_token.cache_position"):
+            cache_position = self._build_cache_position(1)
+        with profile_block("hf.session.append_token.forward"):
+            outputs = forward_causal_lm(
+                self.model,
+                input_ids=input_ids,
+                past_key_values=self._past_key_values,
+                keep_last_only=True,
+                cache_position=cache_position,
+                forward_call=self._compiled_forward,
+            )
+        with profile_block("hf.session.append_token.commit"):
+            self._past_key_values = outputs.past_key_values
+            self._prefix_token_ids.append(normalized_token_id)
+            self._next_cache_position += 1
+            self._current_logits = _extract_next_token_logits(outputs.logits)
+            return self._current_logits
+
+    @profiled("hf.session.append_tokens")
+    def append_tokens(self, token_ids: Sequence[int]) -> list[torch.Tensor]:
+        with profile_block("hf.session.append_tokens.normalize"):
+            tokens = [int(token_id) for token_id in token_ids]
+        if not tokens:
+            return []
+
+        with profile_block("hf.session.append_tokens.prepare"):
+            input_ids = prepare_input_ids(self._device, tokens)
+        with profile_block("hf.session.append_tokens.cache_position"):
+            cache_position = self._build_cache_position(len(tokens))
+        with profile_block("hf.session.append_tokens.forward"):
+            outputs = forward_causal_lm(
+                self.model,
+                input_ids=input_ids,
+                past_key_values=self._past_key_values,
+                keep_last_only=False,
+                cache_position=cache_position,
+                forward_call=self._compiled_forward,
+            )
+        with profile_block("hf.session.append_tokens.materialize_logits"):
+            with profile_block("hf.session.append_tokens.materialize_logits.slice_detach"):
+                logits = outputs.logits[0].detach()
+            with profile_block("hf.session.append_tokens.materialize_logits.unbind_rows"):
+                output_rows = list(logits.unbind(0))
+        with profile_block("hf.session.append_tokens.commit"):
+            self._past_key_values = outputs.past_key_values
+            self._prefix_token_ids.extend(tokens)
+            self._next_cache_position += len(tokens)
+            self._current_logits = logits[-1]
+            return output_rows
+
+    def append_tokens_call_count(self, token_ids: Sequence[int]) -> int:
+        return int(bool(token_ids))
+
+    @profiled("hf.session.rewind")
+    def rewind(self, *, prefix_length: int, current_logits: torch.Tensor) -> None:
+        if not self.supports_rewind:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot rewind because its cache does not support crop()."
+            )
+        self._past_key_values.crop(prefix_length)
+        self._prefix_token_ids = self._prefix_token_ids[:prefix_length]
+        self._next_cache_position = prefix_length
+        self._current_logits = current_logits
+
+    @profiled("hf.session.build_cache_position")
+    def _build_cache_position(self, token_count: int) -> torch.Tensor | None:
+        if self._cache_implementation != "static":
+            return None
+        with profile_block("hf.session.build_cache_position.bounds_check"):
+            if (
+                self._max_cache_len is not None
+                and self._next_cache_position + token_count > self._max_cache_len
+            ):
+                raise ValueError(
+                    "Static cache capacity exceeded. Increase `max_cache_len` or reduce "
+                    "prompt/decode length."
+                )
+        with profile_block("hf.session.build_cache_position.prepare"):
+            return prepare_cache_position(
+                self._device,
+                start=self._next_cache_position,
+                token_count=token_count,
+            )
+
+
+@dataclass
+class HFModelAdapter(ModelAdapter):
+    model: Any
+    tokenizer: Any
+    name: str
+    device: torch.device
+    cache_implementation: str
+    max_cache_len: int | None
+    compiled_forward: Any | None
+
+    @classmethod
+    @profiled("hf.adapter.from_pretrained", synchronize_cuda=True)
+    def from_pretrained(cls, config: HFModelConfig) -> HFModelAdapter:
+        if AutoModelForCausalLM is None or AutoTokenizer is None:
+            raise ImportError(
+                "transformers is not installed. Install project dependencies with "
+                "`python -m pip install -e .[dev]` inside the specdec conda environment."
+            )
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name,
+            trust_remote_code=config.trust_remote_code,
+            local_files_only=config.local_files_only,
+        )
+        dtype = _resolve_torch_dtype(config.torch_dtype)
+        model_load_kwargs: dict[str, Any] = {
+            "device_map": config.device_map,
+            "dtype": dtype,
+            "trust_remote_code": config.trust_remote_code,
+            "local_files_only": config.local_files_only,
+        }
+        quantization_config = _build_quantization_config(config=config)
+        if quantization_config is not None:
+            model_load_kwargs["quantization_config"] = quantization_config
+        model = AutoModelForCausalLM.from_pretrained(config.model_name, **model_load_kwargs)
+        _maybe_crop_decoder_layers(model=model, max_decoder_layers=config.max_decoder_layers)
+        model.eval()
+        max_cache_len = _resolve_max_cache_len(
+            model=model,
+            requested_max_cache_len=config.max_cache_len,
+            cache_implementation=config.cache_implementation,
+        )
+        return cls(
+            model=model,
+            tokenizer=tokenizer,
+            name=config.model_name,
+            device=next(model.parameters()).device,
+            cache_implementation=config.cache_implementation,
+            max_cache_len=max_cache_len,
+            compiled_forward=_build_compiled_forward(model=model, config=config),
+        )
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def tokenizer_signature(self) -> str:
+        vocab = self.tokenizer.get_vocab()
+        payload = json.dumps(vocab, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @property
+    def eos_token_id(self) -> int | None:
+        return self.tokenizer.eos_token_id
+
+    def encode(self, text: str) -> list[int]:
+        return list(self.tokenizer.encode(text, add_special_tokens=False))
+
+    def decode(self, token_ids: Sequence[int]) -> str:
+        return self.tokenizer.decode(list(token_ids), skip_special_tokens=False)
+
+    @profiled("hf.adapter.start_session")
+    def start_session(self, prefix_token_ids: Sequence[int]) -> HFModelSession:
+        prefix = [int(token_id) for token_id in prefix_token_ids]
+        if self.cache_implementation == "static" and self.max_cache_len is not None:
+            if len(prefix) > self.max_cache_len:
+                raise ValueError(
+                    "Static cache max_cache_len is smaller than the prefix length."
+                )
+        input_ids = prepare_input_ids(self.device, prefix)
+        past_key_values = (
+            _build_static_cache(self.model, max_cache_len=self.max_cache_len)
+            if self.cache_implementation == "static"
+            else None
+        )
+        outputs = forward_causal_lm(
+            self.model,
+            input_ids=input_ids,
+            past_key_values=past_key_values,
+            cache_position=prepare_cache_position(
+                self.device,
+                start=0,
+                token_count=len(prefix),
+            )
+            if self.cache_implementation == "static"
+            else None,
+            keep_last_only=True,
+        )
+        return HFModelSession(
+            model=self.model,
+            _device=self.device,
+            _prefix_token_ids=prefix,
+            _past_key_values=outputs.past_key_values,
+            _current_logits=_extract_next_token_logits(outputs.logits),
+            _cache_implementation=self.cache_implementation,
+            _max_cache_len=self.max_cache_len,
+            _next_cache_position=len(prefix),
+            _compiled_forward=self.compiled_forward,
+        )
+
+    @profiled("hf.adapter.next_token_logits")
+    def next_token_logits(self, prefix_token_ids: Sequence[int]) -> torch.Tensor:
+        input_ids = prepare_input_ids(self.device, prefix_token_ids)
+        outputs = forward_causal_lm(
+            self.model,
+            input_ids=input_ids,
+            keep_last_only=True,
+        )
+        return _extract_next_token_logits(outputs.logits)
+
+    @profiled("hf.adapter.full_forward_next_token_logits")
+    def full_forward_next_token_logits(self, prefix_token_ids: Sequence[int]) -> torch.Tensor:
+        input_ids = prepare_input_ids(self.device, prefix_token_ids)
+        outputs = forward_causal_lm(
+            self.model,
+            input_ids=input_ids,
+            keep_last_only=False,
+        )
+        return _extract_next_token_logits(outputs.logits)
+
+
+def _resolve_torch_dtype(value: str) -> str | torch.dtype:
+    mapping = {
+        "auto": "auto",
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+    if value not in mapping:
+        raise ValueError(f"Unsupported torch dtype: {value}")
+    return mapping[value]
+
+
+def _build_quantization_config(*, config: HFModelConfig) -> Any | None:
+    if config.quantization is None:
+        return None
+    if BitsAndBytesConfig is None:
+        raise ImportError(
+            "transformers BitsAndBytesConfig is unavailable in this environment. "
+            "Leave `quantization: null` or install a compatible bitsandbytes stack."
+        )
+    if not _is_module_available("bitsandbytes"):
+        raise ImportError(
+            "HF draft quantization currently requires `bitsandbytes`, but it is not "
+            "installed in the active specdec environment. On the current native Windows "
+            "stack, keep `quantization: null` and prefer `max_decoder_layers` first."
+        )
+    if config.quantization == "bitsandbytes_8bit":
+        return BitsAndBytesConfig(load_in_8bit=True)
+    if config.quantization == "bitsandbytes_4bit":
+        return BitsAndBytesConfig(load_in_4bit=True)
+    raise ValueError(f"Unsupported quantization mode: {config.quantization}")
+
+
+@profiled("hf.crop_decoder_layers")
+def _maybe_crop_decoder_layers(*, model: Any, max_decoder_layers: int | None) -> None:
+    if max_decoder_layers is None:
+        return
+    parent_module, attr_name, layers = _resolve_decoder_layers_container(model)
+    total_layers = len(layers)
+    if max_decoder_layers > total_layers:
+        raise ValueError(
+            "max_decoder_layers exceeds the model's available decoder layers: "
+            f"requested={max_decoder_layers}, available={total_layers}."
+        )
+    if max_decoder_layers == total_layers:
+        return
+    cropped_layers = torch.nn.ModuleList(list(layers[:max_decoder_layers]))
+    setattr(parent_module, attr_name, cropped_layers)
+    if hasattr(model.config, "num_hidden_layers"):
+        model.config.num_hidden_layers = max_decoder_layers
+    if hasattr(model.config, "num_layers"):
+        model.config.num_layers = max_decoder_layers
+
+
+def _resolve_decoder_layers_container(
+    model: Any,
+) -> tuple[Any, str, torch.nn.ModuleList]:
+    candidate_paths = (
+        ("model", "layers"),
+        ("transformer", "h"),
+        ("gpt_neox", "layers"),
+        ("backbone", "layers"),
+    )
+    for path in candidate_paths:
+        parent_module = model
+        for attr_name in path[:-1]:
+            parent_module = getattr(parent_module, attr_name, None)
+            if parent_module is None:
+                break
+        if parent_module is None:
+            continue
+        layers = getattr(parent_module, path[-1], None)
+        if isinstance(layers, torch.nn.ModuleList):
+            return parent_module, path[-1], layers
+    raise ValueError(
+        f"Model {type(model).__name__} does not expose a supported decoder layer container."
+    )
+
+
+def _is_module_available(module_name: str) -> bool:
+    try:
+        __import__(module_name)
+    except ImportError:
+        return False
+    return True
+
+
+@profiled("hf.prepare_input_ids")
+def prepare_input_ids(device: torch.device, token_ids: Sequence[int]) -> torch.Tensor:
+    if not token_ids:
+        raise ValueError("HFModelAdapter requires at least one token in the prefix.")
+    with profile_block("hf.prepare_input_ids.normalize"):
+        normalized_token_ids = list(token_ids)
+    with profile_block("hf.prepare_input_ids.tensor_alloc"):
+        return torch.tensor([normalized_token_ids], device=device, dtype=torch.long)
+
+
+@profiled("hf.prepare_cache_position")
+def prepare_cache_position(
+    device: torch.device,
+    *,
+    start: int,
+    token_count: int,
+) -> torch.Tensor:
+    if token_count <= 0:
+        raise ValueError("token_count must be > 0 for cache_position.")
+    return torch.arange(start, start + token_count, device=device, dtype=torch.long)
+
+
+@profiled("hf.forward_causal_lm")
+def forward_causal_lm(
+    model: Any,
+    *,
+    input_ids: torch.Tensor,
+    past_key_values: Any | None = None,
+    keep_last_only: bool = False,
+    cache_position: torch.Tensor | None = None,
+    forward_call: Any | None = None,
+) -> Any:
+    with profile_block("hf.forward_causal_lm.build_kwargs"):
+        with profile_block("hf.forward_causal_lm.build_kwargs.base"):
+            kwargs: dict[str, Any] = {
+                "input_ids": input_ids,
+                "use_cache": True,
+            }
+            if past_key_values is not None:
+                kwargs["past_key_values"] = past_key_values
+            if cache_position is not None:
+                kwargs["cache_position"] = cache_position
+        with profile_block("hf.forward_causal_lm.build_kwargs.logits_to_keep"):
+            if _supports_logits_to_keep(type(model)):
+                kwargs["logits_to_keep"] = 1 if keep_last_only else int(input_ids.shape[1])
+    with torch.inference_mode():
+        try:
+            if isinstance(forward_call, _CudagraphsSingleTokenDecodeForward):
+                with profile_block("hf.forward_causal_lm.cudagraphs_dispatch"):
+                    return forward_call(**kwargs)
+            with profile_block("hf.forward_causal_lm.model_call", synchronize_cuda=True):
+                return (forward_call or model)(**kwargs)
+        except Exception as exc:
+            if forward_call is None:
+                raise
+            raise RuntimeError(
+                "Compiled Hugging Face forward failed. Disable `compile_enabled` or "
+                "fix the local torch.compile/Triton setup for this environment."
+            ) from exc
+
+
+@profiled("hf.extract_next_token_logits")
+def _extract_next_token_logits(logits: torch.Tensor) -> torch.Tensor:
+    return logits[0, -1].detach()
+
+
+@cache
+def _supports_logits_to_keep(model_cls: type) -> bool:
+    return "logits_to_keep" in inspect.signature(model_cls.forward).parameters
+
+
+def _resolve_max_cache_len(
+    *,
+    model: Any,
+    requested_max_cache_len: int | None,
+    cache_implementation: str,
+) -> int | None:
+    if cache_implementation != "static":
+        return None
+    if requested_max_cache_len is not None:
+        return requested_max_cache_len
+    max_position_embeddings = getattr(model.config, "max_position_embeddings", None)
+    if max_position_embeddings is None:
+        raise ValueError(
+            "Static cache requires `max_cache_len` when the model config does not expose "
+            "`max_position_embeddings`."
+        )
+    return int(max_position_embeddings)
+
+
+def _build_static_cache(model: Any, *, max_cache_len: int | None) -> Any:
+    if StaticCache is None:
+        raise ImportError(
+            "transformers StaticCache is unavailable in this environment."
+        )
+    if max_cache_len is None:
+        raise ValueError("Static cache requires a resolved max_cache_len.")
+    return StaticCache(config=model.config, max_cache_len=max_cache_len)
+
+
+def _build_compiled_forward(*, model: Any, config: HFModelConfig) -> Any | None:
+    if not config.compile_enabled:
+        return None
+    if CompileConfig is None:
+        raise ImportError(
+            "transformers CompileConfig is unavailable in this environment."
+        )
+    if not hasattr(model, "get_compiled_call"):
+        raise ValueError(
+            f"Model {type(model).__name__} does not expose get_compiled_call()."
+        )
+    compile_config = CompileConfig(
+        fullgraph=config.compile_fullgraph,
+        dynamic=config.compile_dynamic,
+        backend=config.compile_backend,
+        mode=_resolve_compile_mode(
+            backend=config.compile_backend,
+            requested_mode=config.compile_mode,
+        ),
+    )
+    compiled_forward = model.get_compiled_call(compile_config)
+    if config.compile_backend == "cudagraphs":
+        return _build_cudagraphs_forward(model=model, compiled_forward=compiled_forward)
+    return _wrap_compiled_forward(
+        compiled_forward=compiled_forward,
+        backend=config.compile_backend,
+    )
+
+
+def _is_static_cache(cache: Any) -> bool:
+    if StaticCache is None:
+        return False
+    return isinstance(cache, StaticCache)
+
+
+def _resolve_compile_mode(*, backend: str, requested_mode: str | None) -> str | None:
+    # On this stack, only the inductor path meaningfully consumes `mode`.
+    # Other backends either error (`cudagraphs`) or warn that the kwarg is ignored
+    # (`aot_eager`), so normalize them to `None`.
+    if backend not in _MODEFUL_TORCH_COMPILE_BACKENDS:
+        return None
+    return requested_mode
+
+
+def _wrap_compiled_forward(*, compiled_forward: Any, backend: str) -> Any:
+    if backend != "cudagraphs" or not callable(compiled_forward):
+        return compiled_forward
+    mark_step_begin = getattr(torch.compiler, "cudagraph_mark_step_begin", None)
+    if mark_step_begin is None:
+        return compiled_forward
+
+    @wraps(compiled_forward)
+    def wrapped_forward(**kwargs: Any) -> Any:
+        mark_step_begin()
+        return compiled_forward(**kwargs)
+
+    return wrapped_forward
+
+
+def _build_cudagraphs_forward(*, model: Any, compiled_forward: Any) -> Any:
+    return _CudagraphsSingleTokenDecodeForward(
+        model=model,
+        generic_forward=_wrap_compiled_forward(
+            compiled_forward=compiled_forward,
+            backend="cudagraphs",
+        ),
+        thin_forward=_build_thin_cudagraphs_decode_forward(model),
+    )
+
+
+def _build_thin_cudagraphs_decode_forward(model: Any) -> Any:
+    def thin_forward(
+        input_ids: torch.Tensor,
+        past_key_values: Any,
+        cache_position: torch.Tensor,
+    ) -> tuple[torch.Tensor, Any]:
+        outputs = model.forward(
+            input_ids=input_ids,
+            use_cache=True,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            logits_to_keep=1,
+            return_dict=False,
+        )
+        return _extract_logits_and_past_key_values(outputs)
+
+    return torch.compile(
+        thin_forward,
+        backend="cudagraphs",
+        fullgraph=False,
+        dynamic=None,
+    )
+
+
+def _build_multi_token_cudagraphs_decode_forward(model: Any, *, token_count: int) -> Any:
+    supports_logits_to_keep = _supports_logits_to_keep(type(model))
+
+    def thin_forward(
+        input_ids: torch.Tensor,
+        past_key_values: Any,
+        cache_position: torch.Tensor,
+        logits_to_keep: int | None = None,
+    ) -> tuple[torch.Tensor, Any]:
+        if input_ids.shape[1] != token_count:
+            raise ValueError(
+                f"Expected input_ids sequence length {token_count}, got {input_ids.shape[1]}."
+            )
+        if logits_to_keep is not None and int(logits_to_keep) != token_count:
+            raise ValueError(
+                f"Expected logits_to_keep {token_count}, got {logits_to_keep}."
+            )
+        forward_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "use_cache": True,
+            "past_key_values": past_key_values,
+            "cache_position": cache_position,
+            "return_dict": False,
+        }
+        if supports_logits_to_keep:
+            forward_kwargs["logits_to_keep"] = token_count
+        outputs = model.forward(**forward_kwargs)
+        return _extract_logits_and_past_key_values(outputs)
+
+    return torch.compile(
+        thin_forward,
+        backend="cudagraphs",
+        fullgraph=False,
+        dynamic=None,
+    )
+
+
+@profiled("hf.extract_logits_and_past_key_values")
+def _extract_logits_and_past_key_values(outputs: Any) -> tuple[torch.Tensor, Any]:
+    if isinstance(outputs, tuple):
+        if len(outputs) < 2:
+            raise ValueError("Expected tuple outputs to contain logits and past_key_values.")
+        return outputs[0], outputs[1]
+    return outputs.logits, outputs.past_key_values
+
+
+def _can_use_thin_cudagraphs_kwargs(kwargs: dict[str, Any]) -> bool:
+    input_ids = kwargs.get("input_ids")
+    cache_position = kwargs.get("cache_position")
+    past_key_values = kwargs.get("past_key_values")
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(
+        cache_position, torch.Tensor
+    ):
+        return False
+    if kwargs.get("use_cache") is not True:
+        return False
+    if kwargs.get("logits_to_keep") != 1:
+        return False
+    if input_ids.device.type != "cuda":
+        return False
+    if tuple(input_ids.shape) != (1, 1):
+        return False
+    if cache_position.numel() != 1:
+        return False
+    if not _is_static_cache(past_key_values):
+        return False
+    allowed_keys = {
+        "input_ids",
+        "use_cache",
+        "past_key_values",
+        "cache_position",
+        "logits_to_keep",
+    }
+    return set(kwargs).issubset(allowed_keys)
+
+
+def _resolve_static_cudagraphs_multi_token_count(kwargs: dict[str, Any]) -> int | None:
+    input_ids = kwargs.get("input_ids")
+    cache_position = kwargs.get("cache_position")
+    past_key_values = kwargs.get("past_key_values")
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(
+        cache_position, torch.Tensor
+    ):
+        return None
+    if kwargs.get("use_cache") is not True:
+        return None
+    if input_ids.device.type != "cuda":
+        return None
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        return None
+    token_count = int(input_ids.shape[1])
+    if token_count <= 0:
+        return None
+    if cache_position.numel() != token_count:
+        return None
+    if not _is_static_cache(past_key_values):
+        return None
+    logits_to_keep = kwargs.get("logits_to_keep")
+    if logits_to_keep is not None and int(logits_to_keep) != token_count:
+        return None
+    allowed_keys = {
+        "input_ids",
+        "use_cache",
+        "past_key_values",
+        "cache_position",
+        "logits_to_keep",
+    }
+    if not set(kwargs).issubset(allowed_keys):
+        return None
+    return token_count

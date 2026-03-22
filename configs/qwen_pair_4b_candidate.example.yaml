@@ -1,0 +1,35 @@
+runtime: transformers
+
+# Optional higher-end target pair.
+# Try this only after the 0.8B -> 2B path is stable on your machine.
+# On a 16 GB GPU, loading both models together may still be tight depending on:
+# - actual runtime overhead
+# - KV cache size
+# - max_new_tokens / prompt length
+# - Windows allocator behavior
+
+draft_model:
+  model_name: Qwen/Qwen3.5-0.8B-Base
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: true
+
+target_model:
+  model_name: Qwen/Qwen3.5-4B-Base
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+
+decode:
+  gamma: 4
+  max_new_tokens: 64
+  stop_on_eos: true
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

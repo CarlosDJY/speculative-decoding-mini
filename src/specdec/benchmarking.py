@@ -1,0 +1,2110 @@
+from __future__ import annotations
+
+import gc
+import json
+import statistics
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+import torch
+
+from .adapters.hf import HFModelAdapter
+from .autoregressive import generate_autoregressive_result, resolve_target_only_reference_kernel
+from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
+from .decoder import SpeculativeDecoder
+from .probing import probe_hf_session_forward_breakdown
+from .profiling import profiling_session
+from .schemas import (
+    BenchmarkComparison,
+    BenchmarkCorrectness,
+    BenchmarkReport,
+    BenchmarkRunResult,
+    GenerationResult,
+)
+
+ProfileMode = Literal["target_only", "speculative", "both"]
+
+
+@dataclass(frozen=True)
+class BenchmarkScenario:
+    summary: BenchmarkRunResult
+    runs: list[BenchmarkRunResult]
+    wall_time_std_sec: float
+    tokens_per_sec_std: float
+    model_load_sec: float
+
+
+@dataclass(frozen=True)
+class BenchmarkScenarioDefinition:
+    name: str
+    mode: str
+    run_once: Callable[[], GenerationResult]
+
+
+@dataclass(frozen=True)
+class InterleavedBenchmarkResult:
+    scenarios: dict[str, BenchmarkScenario]
+    first_results: dict[str, GenerationResult]
+    cycle_orders: list[list[str]]
+
+
+def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str, object]:
+    return {
+        "max_new_tokens": config.decode.max_new_tokens,
+        "adaptive_gamma_min": config.decode.adaptive_gamma_min,
+        "adaptive_gamma_max": config.decode.adaptive_gamma_max,
+        "proposal_logit_gap_threshold": config.decode.proposal_logit_gap_threshold,
+        "proposal_logit_gap_start_step": config.decode.proposal_logit_gap_start_step,
+        "round_single_step_after_correction": (
+            config.decode.round_single_step_after_correction
+        ),
+        "round_single_step_logit_gap_threshold": (
+            config.decode.round_single_step_logit_gap_threshold
+        ),
+        "round_single_step_after_zero_accept_rounds": (
+            config.decode.round_single_step_after_zero_accept_rounds
+        ),
+        "round_single_step_after_low_accept_rounds": (
+            config.decode.round_single_step_after_low_accept_rounds
+        ),
+        "round_single_step_low_accept_max_accepted_tokens": (
+            config.decode.round_single_step_low_accept_max_accepted_tokens
+        ),
+        "round_single_step_cooldown_rounds": (
+            config.decode.round_single_step_cooldown_rounds
+        ),
+        "target_verify_mode": config.decode.target_verify_mode,
+        "sampling_strategy": config.sampling.strategy,
+        "temperature": config.sampling.temperature,
+        "seed": config.seed,
+    }
+
+
+def benchmark_transformers_config(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=config.decode,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=config.decode,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            ),
+        ),
+        BenchmarkScenarioDefinition(
+            name="speculative",
+            mode="speculative",
+            run_once=lambda: decoder.generate(prompt_ids, collect_traces=False),
+        ),
+    ]
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        speculative = interleaved.scenarios["speculative"]
+        prompt_length_tokens = len(prompt_ids)
+        correctness = _build_correctness(
+            target,
+            interleaved.first_results["target_only"],
+            interleaved.first_results["speculative"],
+        )
+        target_only_reference_kernel = resolve_target_only_reference_kernel(config.decode)
+
+        comparison = _build_comparison_against_target_only(
+            target_only=target_only.summary,
+            speculative=speculative.summary,
+        )
+
+        report = BenchmarkReport(
+            config={
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": prompt_length_tokens,
+                "gamma": config.decode.gamma,
+                **_shared_generation_config_payload(config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": target_only_reference_kernel,
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "measurement_style": "single_process_shared_models_interleaved",
+            },
+            target_only=target_only.summary,
+            speculative=speculative.summary,
+            comparison=comparison,
+            correctness=correctness,
+        )
+
+        payload = {
+            "config": report.config,
+            "target_only": asdict(report.target_only),
+            "speculative": asdict(report.speculative),
+            "comparison": asdict(report.comparison),
+            "correctness": asdict(report.correctness),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "speculative_runs": [asdict(run) for run in speculative.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "speculative_stats": {
+                "wall_time_std_sec": speculative.wall_time_std_sec,
+                "tokens_per_sec_std": speculative.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload(payload, output_dir=output_dir)
+    return payload, output_path
+
+
+def benchmark_transformers_logit_gap_compare_config(
+    config: TransformersRunConfig,
+    *,
+    heuristic_threshold: float | None = None,
+    heuristic_start_step: int | None = None,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if config.sampling.strategy != "greedy":
+        raise ValueError(
+            "Logit-gap compare benchmark currently supports only greedy decoding."
+        )
+
+    variant_decode_configs = _build_logit_gap_compare_variant_decode_configs(
+        config.decode,
+        heuristic_threshold=heuristic_threshold,
+        heuristic_start_step=heuristic_start_step,
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+
+    decoders = {
+        variant_name: SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+        for variant_name, decode_config in variant_decode_configs.items()
+    }
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=config.decode,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            ),
+        ),
+        *[
+            BenchmarkScenarioDefinition(
+                name=f"speculative_{variant_name}",
+                mode="speculative",
+                run_once=lambda decoder=decoder: decoder.generate(
+                    prompt_ids,
+                    collect_traces=False,
+                ),
+            )
+            for variant_name, decoder in decoders.items()
+        ],
+    ]
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        target_only_first = interleaved.first_results["target_only"]
+        speculative_by_variant: dict[str, dict] = {}
+        speculative_runs_by_variant: dict[str, list[dict]] = {}
+        speculative_stats_by_variant: dict[str, dict] = {}
+        comparison_by_variant: dict[str, dict] = {}
+        correctness_by_variant: dict[str, dict] = {}
+
+        for variant_name in variant_decode_configs:
+            scenario_key = f"speculative_{variant_name}"
+            scenario = interleaved.scenarios[scenario_key]
+            speculative_by_variant[variant_name] = asdict(scenario.summary)
+            speculative_runs_by_variant[variant_name] = [
+                asdict(run) for run in scenario.runs
+            ]
+            speculative_stats_by_variant[variant_name] = {
+                "wall_time_std_sec": scenario.wall_time_std_sec,
+                "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            }
+            comparison_by_variant[variant_name] = asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only.summary,
+                    speculative=scenario.summary,
+                )
+            )
+            correctness_by_variant[variant_name] = asdict(
+                _build_correctness(
+                    target,
+                    target_only_first,
+                    interleaved.first_results[scenario_key],
+                )
+            )
+
+        logit_gap_on = interleaved.scenarios["speculative_logit_gap_on"].summary
+        logit_gap_off = interleaved.scenarios["speculative_logit_gap_off"].summary
+
+        payload = {
+            "config": {
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": config.decode.gamma,
+                **_shared_generation_config_payload(config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    config.decode
+                ),
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "comparison_variants": list(variant_decode_configs),
+                "measurement_style": "single_process_shared_models_interleaved_logit_gap_compare",
+            },
+            "variant_decode_configs": {
+                variant_name: {
+                    "proposal_logit_gap_threshold": decode_config.proposal_logit_gap_threshold,
+                    "proposal_logit_gap_start_step": decode_config.proposal_logit_gap_start_step,
+                }
+                for variant_name, decode_config in variant_decode_configs.items()
+            },
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "speculative_by_variant": speculative_by_variant,
+            "speculative_runs_by_variant": speculative_runs_by_variant,
+            "speculative_stats_by_variant": speculative_stats_by_variant,
+            "comparison_by_variant": comparison_by_variant,
+            "correctness_by_variant": correctness_by_variant,
+            "logit_gap_on_vs_off": _build_logit_gap_effect_vs_off(
+                logit_gap_on=logit_gap_on,
+                logit_gap_off=logit_gap_off,
+            ),
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_logit_gap_compare",
+    )
+    return payload, output_path
+
+
+def benchmark_transformers_round_gating_compare_config(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    variant_decode_configs = _build_round_gating_compare_variant_decode_configs(
+        config.decode
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+
+    decoders = {
+        variant_name: SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+        for variant_name, decode_config in variant_decode_configs.items()
+    }
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=config.decode,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            ),
+        ),
+        *[
+            BenchmarkScenarioDefinition(
+                name=f"speculative_{variant_name}",
+                mode="speculative",
+                run_once=lambda decoder=decoder: decoder.generate(
+                    prompt_ids,
+                    collect_traces=False,
+                ),
+            )
+            for variant_name, decoder in decoders.items()
+        ],
+    ]
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        target_only_first = interleaved.first_results["target_only"]
+        speculative_by_variant: dict[str, dict] = {}
+        speculative_runs_by_variant: dict[str, list[dict]] = {}
+        speculative_stats_by_variant: dict[str, dict] = {}
+        comparison_by_variant: dict[str, dict] = {}
+        correctness_by_variant: dict[str, dict] = {}
+
+        for variant_name in variant_decode_configs:
+            scenario_key = f"speculative_{variant_name}"
+            scenario = interleaved.scenarios[scenario_key]
+            speculative_by_variant[variant_name] = asdict(scenario.summary)
+            speculative_runs_by_variant[variant_name] = [
+                asdict(run) for run in scenario.runs
+            ]
+            speculative_stats_by_variant[variant_name] = {
+                "wall_time_std_sec": scenario.wall_time_std_sec,
+                "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            }
+            comparison_by_variant[variant_name] = asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only.summary,
+                    speculative=scenario.summary,
+                )
+            )
+            correctness_by_variant[variant_name] = asdict(
+                _build_correctness(
+                    target,
+                    target_only_first,
+                    interleaved.first_results[scenario_key],
+                )
+            )
+
+        after_correction_off = interleaved.scenarios[
+            "speculative_after_correction_off"
+        ].summary
+        after_correction_on = interleaved.scenarios[
+            "speculative_after_correction_on"
+        ].summary
+
+        payload = {
+            "config": {
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": config.decode.gamma,
+                **_shared_generation_config_payload(config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    config.decode
+                ),
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "comparison_variants": list(variant_decode_configs),
+                "measurement_style": (
+                    "single_process_shared_models_interleaved_round_gating_compare"
+                ),
+            },
+            "variant_decode_configs": {
+                variant_name: {
+                    "round_single_step_after_correction": (
+                        decode_config.round_single_step_after_correction
+                    ),
+                    "round_single_step_logit_gap_threshold": (
+                        decode_config.round_single_step_logit_gap_threshold
+                    ),
+                }
+                for variant_name, decode_config in variant_decode_configs.items()
+            },
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "speculative_by_variant": speculative_by_variant,
+            "speculative_runs_by_variant": speculative_runs_by_variant,
+            "speculative_stats_by_variant": speculative_stats_by_variant,
+            "comparison_by_variant": comparison_by_variant,
+            "correctness_by_variant": correctness_by_variant,
+            "after_correction_on_vs_off": _build_round_gating_effect_vs_off(
+                after_correction_on=after_correction_on,
+                after_correction_off=after_correction_off,
+            ),
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_round_gating_compare",
+    )
+    return payload, output_path
+
+
+def benchmark_transformers_draft_layer_sweep_config(
+    config: TransformersRunConfig,
+    *,
+    max_decoder_layers: list[int],
+    round_single_step_after_correction: bool = False,
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    normalized_layers = _normalize_positive_int_values(
+        max_decoder_layers,
+        value_label="max_decoder_layers",
+    )
+    decode_config = replace(
+        config.decode,
+        round_single_step_after_correction=round_single_step_after_correction,
+    )
+    variant_draft_model_configs = _build_draft_layer_sweep_variant_model_configs(
+        config.draft_model,
+        max_decoder_layers=normalized_layers,
+    )
+
+    target_started = time.perf_counter()
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    target_model_load_sec = time.perf_counter() - target_started
+    prompt_ids = target.encode(config.prompt)
+
+    def run_target_only_once() -> GenerationResult:
+        return generate_autoregressive_result(
+            target,
+            prompt_ids,
+            decode_config=decode_config,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+
+    try:
+        target_only, target_only_first = _run_benchmark_scenario_with_first_result(
+            mode="target_only",
+            run_once=run_target_only_once,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+
+        speculative_by_variant: dict[str, dict] = {}
+        speculative_runs_by_variant: dict[str, list[dict]] = {}
+        speculative_stats_by_variant: dict[str, dict] = {}
+        comparison_by_variant: dict[str, dict] = {}
+        correctness_by_variant: dict[str, dict] = {}
+
+        for variant_name, draft_model_config in variant_draft_model_configs.items():
+            draft_started = time.perf_counter()
+            draft = HFModelAdapter.from_pretrained(draft_model_config)
+            draft_model_load_sec = time.perf_counter() - draft_started
+            decoder = SpeculativeDecoder(
+                draft,
+                target,
+                decode_config=decode_config,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            )
+
+            def run_speculative_once(local_decoder=decoder) -> GenerationResult:
+                return local_decoder.generate(prompt_ids, collect_traces=False)
+
+            try:
+                scenario, first_result = _run_benchmark_scenario_with_first_result(
+                    mode="speculative",
+                    run_once=run_speculative_once,
+                    warmup_runs=warmup_runs,
+                    repeat_runs=repeat_runs,
+                )
+                speculative_by_variant[variant_name] = asdict(scenario.summary)
+                speculative_runs_by_variant[variant_name] = [
+                    asdict(run) for run in scenario.runs
+                ]
+                speculative_stats_by_variant[variant_name] = {
+                    "wall_time_std_sec": scenario.wall_time_std_sec,
+                    "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                    "draft_model_load_sec": draft_model_load_sec,
+                }
+                comparison_by_variant[variant_name] = asdict(
+                    _build_comparison_against_target_only(
+                        target_only=target_only.summary,
+                        speculative=scenario.summary,
+                    )
+                )
+                correctness_by_variant[variant_name] = asdict(
+                    _build_correctness(
+                        target,
+                        target_only_first,
+                        first_result,
+                    )
+                )
+            finally:
+                _release_models(draft)
+
+        payload = {
+            "config": {
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": decode_config.gamma,
+                **_shared_generation_config_payload(
+                    replace(config, decode=decode_config)
+                ),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    decode_config
+                ),
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "comparison_variants": list(variant_draft_model_configs),
+                "measurement_style": (
+                    "single_process_shared_target_sequential_draft_layer_sweep"
+                ),
+            },
+            "variant_draft_model_configs": {
+                variant_name: {
+                    "model_name": draft_model_config.model_name,
+                    "max_decoder_layers": draft_model_config.max_decoder_layers,
+                    "quantization": draft_model_config.quantization,
+                }
+                for variant_name, draft_model_config in variant_draft_model_configs.items()
+            },
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "target_model_load_sec": target_model_load_sec,
+            },
+            "speculative_by_variant": speculative_by_variant,
+            "speculative_runs_by_variant": speculative_runs_by_variant,
+            "speculative_stats_by_variant": speculative_stats_by_variant,
+            "comparison_by_variant": comparison_by_variant,
+            "correctness_by_variant": correctness_by_variant,
+        }
+    finally:
+        _release_models(target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_draft_layer_sweep",
+    )
+    return payload, output_path
+
+
+def benchmark_transformers_gamma_sweep_config(
+    config: TransformersRunConfig,
+    *,
+    gamma_values: list[int],
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/benchmarks",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    normalized_gammas = _normalize_gamma_values(gamma_values)
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=config.decode,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            ),
+        )
+    ]
+
+    decoders: dict[int, SpeculativeDecoder] = {}
+    for gamma in normalized_gammas:
+        decode_config = replace(config.decode, gamma=gamma)
+        decoders[gamma] = SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=decode_config,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+        scenarios.append(
+            BenchmarkScenarioDefinition(
+                name=f"gamma_{gamma}",
+                mode="speculative",
+                run_once=lambda decoder=decoders[gamma]: decoder.generate(
+                    prompt_ids,
+                    collect_traces=False,
+                ),
+            )
+        )
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        target_only_first = interleaved.first_results["target_only"]
+        comparisons: dict[str, dict] = {}
+        speculative_by_gamma: dict[str, dict] = {}
+        speculative_runs_by_gamma: dict[str, list[dict]] = {}
+        speculative_stats_by_gamma: dict[str, dict] = {}
+        correctness_by_gamma: dict[str, dict] = {}
+
+        for gamma in normalized_gammas:
+            scenario_key = f"gamma_{gamma}"
+            scenario = interleaved.scenarios[scenario_key]
+            speculative_by_gamma[str(gamma)] = asdict(scenario.summary)
+            speculative_runs_by_gamma[str(gamma)] = [asdict(run) for run in scenario.runs]
+            speculative_stats_by_gamma[str(gamma)] = {
+                "wall_time_std_sec": scenario.wall_time_std_sec,
+                "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            }
+            comparisons[str(gamma)] = asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only.summary,
+                    speculative=scenario.summary,
+                )
+            )
+            correctness_by_gamma[str(gamma)] = asdict(
+                _build_correctness(
+                    target,
+                    target_only_first,
+                    interleaved.first_results[scenario_key],
+                )
+            )
+
+        payload = {
+            "config": {
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma_values": normalized_gammas,
+                **_shared_generation_config_payload(config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    config.decode
+                ),
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "measurement_style": "single_process_shared_models_interleaved",
+            },
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "speculative_by_gamma": speculative_by_gamma,
+            "speculative_runs_by_gamma": speculative_runs_by_gamma,
+            "speculative_stats_by_gamma": speculative_stats_by_gamma,
+            "comparison_by_gamma": comparisons,
+            "correctness_by_gamma": correctness_by_gamma,
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_gamma_sweep",
+    )
+    return payload, output_path
+
+
+def analyze_transformers_draft_verify_tradeoff_config(
+    config: TransformersRunConfig,
+    *,
+    gamma_values: list[int],
+    benchmark_warmup_runs: int = 1,
+    benchmark_repeat_runs: int = 3,
+    breakdown_warmup_runs: int = 1,
+    breakdown_prefix_token_count: int = 64,
+    output_dir: str | Path = "outputs/analyses",
+) -> tuple[dict, Path]:
+    if config.sampling.strategy != "greedy":
+        raise ValueError(
+            "Draft verify tradeoff analysis currently supports only greedy decoding."
+        )
+    if config.decode.target_verify_mode != "cached_batched":
+        raise ValueError(
+            "Draft verify tradeoff analysis currently expects "
+            "decode.target_verify_mode='cached_batched'."
+        )
+
+    normalized_gammas = _normalize_gamma_values(gamma_values)
+    benchmark_payload, benchmark_output_path = benchmark_transformers_gamma_sweep_config(
+        config,
+        gamma_values=normalized_gammas,
+        warmup_runs=benchmark_warmup_runs,
+        repeat_runs=benchmark_repeat_runs,
+        output_dir=Path(output_dir) / "benchmarks",
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+    shadow_draft_config = replace(config.draft_model, compile_enabled=False)
+    shadow_started = time.perf_counter()
+    shadow_draft = HFModelAdapter.from_pretrained(shadow_draft_config)
+    shadow_model_load_sec = time.perf_counter() - shadow_started
+
+    try:
+        draft_supports_rewind = draft.start_session(prompt_ids).supports_rewind
+        analysis_by_gamma: dict[str, dict] = {}
+        replay_token_counts_needed: set[int] = set()
+        catchup_token_counts_needed: set[int] = set()
+        counts_by_gamma: dict[str, dict] = {}
+
+        for gamma in normalized_gammas:
+            decode_config = replace(config.decode, gamma=gamma)
+            decoder = SpeculativeDecoder(
+                draft,
+                target,
+                decode_config=decode_config,
+                sampling_config=config.sampling,
+                seed=config.seed,
+            )
+            for _ in range(breakdown_warmup_runs):
+                _synchronize_cuda()
+                decoder.generate(prompt_ids, collect_traces=False)
+                _synchronize_cuda()
+
+            _synchronize_cuda()
+            result = decoder.generate(prompt_ids, collect_traces=True)
+            _synchronize_cuda()
+            operation_counts = _derive_draft_operation_counts(
+                result,
+                draft_supports_rewind=draft_supports_rewind,
+            )
+            counts_by_gamma[str(gamma)] = operation_counts
+            replay_token_counts_needed.update(
+                int(token_count_text)
+                for token_count_text in operation_counts["rejection_replay_token_histogram"]
+            )
+            if operation_counts["all_accepted_catchup_calls"] > 0:
+                catchup_token_counts_needed.add(2)
+            analysis_by_gamma[str(gamma)] = {
+                "target_model_calls": result.metrics.target_model_calls,
+                "target_verify_calls": max(0, result.metrics.target_model_calls - 1),
+                "draft_model_calls": result.metrics.draft_model_calls,
+                "acceptance_rate": result.metrics.acceptance_rate,
+                "tokens_per_target_call": result.metrics.tokens_per_target_call,
+                "operation_counts": operation_counts,
+            }
+
+        shadow_operation_costs = {
+            "append_token_1": asdict(
+                probe_hf_session_forward_breakdown(
+                    shadow_draft,
+                    base_text=config.prompt,
+                    role="draft_shadow",
+                    prefix_token_count=breakdown_prefix_token_count,
+                    token_count=1,
+                    operation_name="append_token",
+                    warmup_iterations=1,
+                    measure_iterations=3,
+                )
+            )
+        }
+        for token_count in sorted(replay_token_counts_needed | catchup_token_counts_needed):
+            shadow_operation_costs[f"append_tokens_{token_count}"] = asdict(
+                probe_hf_session_forward_breakdown(
+                    shadow_draft,
+                    base_text=config.prompt,
+                    role="draft_shadow",
+                    prefix_token_count=breakdown_prefix_token_count,
+                    token_count=token_count,
+                    operation_name="append_tokens",
+                    warmup_iterations=1,
+                    measure_iterations=3,
+                )
+            )
+
+        shadow_decoder_layer_cost_ms = _build_shadow_decoder_layer_cost_ms(shadow_operation_costs)
+        for gamma_text, entry in analysis_by_gamma.items():
+            operation_counts = counts_by_gamma[gamma_text]
+            estimated_by_label = _estimate_draft_decoder_layer_time_ms_by_label(
+                operation_counts,
+                shadow_decoder_layer_cost_ms=shadow_decoder_layer_cost_ms,
+            )
+            entry["draft_decoder_layer_time_ms_by_label"] = estimated_by_label
+            entry["draft_decoder_layer_time_ms_total"] = round(sum(estimated_by_label.values()), 6)
+            entry["shadow_operation_cost_ms"] = shadow_decoder_layer_cost_ms
+    finally:
+        _release_models(draft, target, shadow_draft)
+
+    baseline_gamma_text = str(normalized_gammas[0])
+    tradeoff_vs_baseline = _build_draft_verify_tradeoff_vs_baseline(
+        analysis_by_gamma,
+        baseline_gamma_text=baseline_gamma_text,
+    )
+
+    payload = {
+        "config": {
+            "runtime": config.runtime,
+            "prompt": config.prompt,
+            "prompt_length_tokens": len(prompt_ids),
+            "gamma_values": normalized_gammas,
+            **_shared_generation_config_payload(config),
+            "benchmark_warmup_runs": benchmark_warmup_runs,
+            "benchmark_repeat_runs": benchmark_repeat_runs,
+            "breakdown_warmup_runs": breakdown_warmup_runs,
+            "breakdown_prefix_token_count": breakdown_prefix_token_count,
+            "draft_model": config.draft_model.model_name,
+            "target_model": config.target_model.model_name,
+            "draft_cache_implementation": config.draft_model.cache_implementation,
+            "target_cache_implementation": config.target_model.cache_implementation,
+            "draft_compile_enabled": config.draft_model.compile_enabled,
+            "draft_compile_backend": config.draft_model.compile_backend,
+            "draft_compile_mode": config.draft_model.compile_mode,
+            "target_compile_enabled": config.target_model.compile_enabled,
+            "target_compile_backend": config.target_model.compile_backend,
+            "target_compile_mode": config.target_model.compile_mode,
+            "draft_supports_rewind": draft_supports_rewind,
+            "shadow_draft_compile_enabled": shadow_draft_config.compile_enabled,
+            "analysis_style": "benchmark_gamma_sweep_plus_shadow_draft_forward_breakdown",
+        },
+        "benchmark_artifact_path": str(benchmark_output_path),
+        "benchmark": benchmark_payload,
+        "draft_breakdown_by_gamma": analysis_by_gamma,
+        "tradeoff_vs_baseline": tradeoff_vs_baseline,
+        "analysis_model_load_sec": model_load_sec,
+        "shadow_draft_model_load_sec": shadow_model_load_sec,
+        "shadow_operation_breakdown_costs": shadow_operation_costs,
+    }
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="draft_verify_tradeoff_analysis",
+    )
+    return payload, output_path
+
+
+def analyze_transformers_round_traces_config(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int = 1,
+    output_dir: str | Path = "outputs/analysis",
+) -> tuple[dict, Path]:
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=config.decode,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+
+    try:
+        for _ in range(warmup_runs):
+            _synchronize_cuda()
+            decoder.generate(prompt_ids, collect_traces=False)
+            _synchronize_cuda()
+
+        _reset_peak_memory_stats()
+        _synchronize_cuda()
+        started = time.perf_counter()
+        result = decoder.generate(prompt_ids, collect_traces=True)
+        _synchronize_cuda()
+        elapsed = time.perf_counter() - started
+
+        payload = {
+            "config": {
+                "runtime": config.runtime,
+                "prompt": config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": config.decode.gamma,
+                **_shared_generation_config_payload(config),
+                "warmup_runs": warmup_runs,
+                "draft_model": config.draft_model.model_name,
+                "target_model": config.target_model.model_name,
+                "draft_cache_implementation": config.draft_model.cache_implementation,
+                "draft_compile_enabled": config.draft_model.compile_enabled,
+                "draft_compile_backend": config.draft_model.compile_backend,
+                "draft_compile_mode": config.draft_model.compile_mode,
+                "target_cache_implementation": config.target_model.cache_implementation,
+                "target_compile_enabled": config.target_model.compile_enabled,
+                "target_compile_backend": config.target_model.compile_backend,
+                "target_compile_mode": config.target_model.compile_mode,
+                "analysis_style": "single_run_round_trace_analysis",
+            },
+            "model_load_sec": round(model_load_sec, 6),
+            "speculative": {
+                "generated_tokens": len(result.generated_token_ids),
+                "wall_time_sec": round(elapsed, 6),
+                "tokens_per_sec": round(
+                    len(result.generated_token_ids) / elapsed if elapsed > 0 else 0.0,
+                    6,
+                ),
+                "target_model_calls": result.metrics.target_model_calls,
+                "draft_model_calls": result.metrics.draft_model_calls,
+                "acceptance_rate": round(result.metrics.acceptance_rate, 6),
+                "tokens_per_target_call": round(result.metrics.tokens_per_target_call, 6),
+                "peak_gpu_memory_gb": _read_peak_gpu_memory_gb(),
+                "generated_text_preview": result.text[:240],
+            },
+            "round_trace_analysis": _analyze_round_traces(result),
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="round_trace_analysis",
+    )
+    return payload, output_path
+
+
+def profile_transformers_config(
+    config: TransformersRunConfig,
+    *,
+    mode: ProfileMode = "both",
+    warmup_runs: int = 1,
+    output_dir: str | Path = "outputs/profiles",
+) -> tuple[dict, Path]:
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+    if mode not in {"target_only", "speculative", "both"}:
+        raise ValueError("mode must be one of: target_only, speculative, both")
+
+    prompt_length_tokens = _measure_prompt_length_tokens(config)
+    payload = {
+        "config": {
+            "runtime": config.runtime,
+            "prompt": config.prompt,
+            "prompt_length_tokens": prompt_length_tokens,
+            "gamma": config.decode.gamma,
+            **_shared_generation_config_payload(config),
+            "target_only_reference_kernel": resolve_target_only_reference_kernel(config.decode),
+            "draft_cache_implementation": config.draft_model.cache_implementation,
+            "draft_compile_enabled": config.draft_model.compile_enabled,
+            "draft_compile_backend": config.draft_model.compile_backend,
+            "draft_compile_mode": config.draft_model.compile_mode,
+            "target_cache_implementation": config.target_model.cache_implementation,
+            "target_compile_enabled": config.target_model.compile_enabled,
+            "target_compile_backend": config.target_model.compile_backend,
+            "target_compile_mode": config.target_model.compile_mode,
+            "mode": mode,
+            "warmup_runs": warmup_runs,
+        }
+    }
+
+    if mode in {"target_only", "both"}:
+        payload["target_only"] = _profile_target_only(config, warmup_runs=warmup_runs)
+    if mode in {"speculative", "both"}:
+        payload["speculative"] = _profile_speculative(config, warmup_runs=warmup_runs)
+
+    output_path = _write_profile_payload(payload, output_dir=output_dir)
+    return payload, output_path
+
+
+def _benchmark_target_only(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> BenchmarkScenario:
+    started = time.perf_counter()
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(config.prompt)
+
+    def run_once() -> GenerationResult:
+        return generate_autoregressive_result(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+
+    try:
+        scenario = _run_benchmark_scenario(
+            mode="target_only",
+            run_once=run_once,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        return BenchmarkScenario(
+            summary=scenario.summary,
+            runs=scenario.runs,
+            wall_time_std_sec=scenario.wall_time_std_sec,
+            tokens_per_sec_std=scenario.tokens_per_sec_std,
+            model_load_sec=model_load_sec,
+        )
+    finally:
+        _release_models(target)
+
+
+def _profile_target_only(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int,
+) -> dict:
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    prompt_ids = target.encode(config.prompt)
+
+    def run_once() -> GenerationResult:
+        return generate_autoregressive_result(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+
+    try:
+        return _run_profiled_scenario(
+            mode="target_only",
+            run_once=run_once,
+            warmup_runs=warmup_runs,
+        )
+    finally:
+        _release_models(target)
+
+
+def _benchmark_speculative(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> BenchmarkScenario:
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=config.decode,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+    model_load_sec = time.perf_counter() - started
+
+    def run_once() -> GenerationResult:
+        return decoder.generate_from_text(config.prompt, collect_traces=False)
+
+    try:
+        scenario = _run_benchmark_scenario(
+            mode="speculative",
+            run_once=run_once,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        return BenchmarkScenario(
+            summary=scenario.summary,
+            runs=scenario.runs,
+            wall_time_std_sec=scenario.wall_time_std_sec,
+            tokens_per_sec_std=scenario.tokens_per_sec_std,
+            model_load_sec=model_load_sec,
+        )
+    finally:
+        _release_models(draft, target)
+
+
+def _profile_speculative(
+    config: TransformersRunConfig,
+    *,
+    warmup_runs: int,
+) -> dict:
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=config.decode,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+
+    def run_once() -> GenerationResult:
+        return decoder.generate_from_text(config.prompt, collect_traces=False)
+
+    try:
+        return _run_profiled_scenario(
+            mode="speculative",
+            run_once=run_once,
+            warmup_runs=warmup_runs,
+        )
+    finally:
+        _release_models(draft, target)
+
+
+def _run_interleaved_benchmark_scenarios(
+    scenarios: list[BenchmarkScenarioDefinition],
+    *,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> InterleavedBenchmarkResult:
+    for _ in range(warmup_runs):
+        for scenario in scenarios:
+            _synchronize_cuda()
+            scenario.run_once()
+            _synchronize_cuda()
+
+    runs_by_name: dict[str, list[BenchmarkRunResult]] = {
+        scenario.name: [] for scenario in scenarios
+    }
+    first_results: dict[str, GenerationResult] = {}
+    cycle_orders: list[list[str]] = []
+    for cycle_index in range(repeat_runs):
+        ordered = _order_scenarios_for_cycle(scenarios, cycle_index)
+        cycle_orders.append([scenario.name for scenario in ordered])
+        for scenario in ordered:
+            run_result, generation_result = _measure_benchmark_run(
+                mode=scenario.mode,
+                run_once=scenario.run_once,
+            )
+            runs_by_name[scenario.name].append(run_result)
+            first_results.setdefault(scenario.name, generation_result)
+
+    summarized = {
+        scenario.name: BenchmarkScenario(
+            summary=_summarize_benchmark_runs(runs_by_name[scenario.name]),
+            runs=runs_by_name[scenario.name],
+            wall_time_std_sec=_std(run.wall_time_sec for run in runs_by_name[scenario.name]),
+            tokens_per_sec_std=_std(run.tokens_per_sec for run in runs_by_name[scenario.name]),
+            model_load_sec=0.0,
+        )
+        for scenario in scenarios
+    }
+    return InterleavedBenchmarkResult(
+        scenarios=summarized,
+        first_results=first_results,
+        cycle_orders=cycle_orders,
+    )
+
+
+def _run_benchmark_scenario(
+    *,
+    mode: str,
+    run_once,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> BenchmarkScenario:
+    scenario, _ = _run_benchmark_scenario_with_first_result(
+        mode=mode,
+        run_once=run_once,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+    )
+    return scenario
+
+
+def _run_benchmark_scenario_with_first_result(
+    *,
+    mode: str,
+    run_once,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> tuple[BenchmarkScenario, GenerationResult]:
+    for _ in range(warmup_runs):
+        _synchronize_cuda()
+        run_once()
+        _synchronize_cuda()
+
+    runs: list[BenchmarkRunResult] = []
+    first_result: GenerationResult | None = None
+    for _ in range(repeat_runs):
+        run_result, generation_result = _measure_benchmark_run(mode=mode, run_once=run_once)
+        runs.append(run_result)
+        if first_result is None:
+            first_result = generation_result
+
+    if first_result is None:
+        raise ValueError("Expected at least one measured benchmark run.")
+
+    return (
+        BenchmarkScenario(
+            summary=_summarize_benchmark_runs(runs),
+            runs=runs,
+            wall_time_std_sec=_std(run.wall_time_sec for run in runs),
+            tokens_per_sec_std=_std(run.tokens_per_sec for run in runs),
+            model_load_sec=0.0,
+        ),
+        first_result,
+    )
+
+
+def _run_profiled_scenario(
+    *,
+    mode: str,
+    run_once,
+    warmup_runs: int,
+) -> dict:
+    for _ in range(warmup_runs):
+        _synchronize_cuda()
+        run_once()
+        _synchronize_cuda()
+
+    _reset_peak_memory_stats()
+    with profiling_session(synchronize_cuda_by_default=False) as profiler:
+        _synchronize_cuda()
+        started = time.perf_counter()
+        result = run_once()
+        _synchronize_cuda()
+        elapsed = time.perf_counter() - started
+
+    return {
+        "mode": mode,
+        "generated_tokens": len(result.generated_token_ids),
+        "wall_time_sec": elapsed,
+        "tokens_per_sec": len(result.generated_token_ids) / elapsed if elapsed > 0 else 0.0,
+        "target_model_calls": result.metrics.target_model_calls,
+        "draft_model_calls": result.metrics.draft_model_calls,
+        "acceptance_rate": (
+            result.metrics.acceptance_rate if mode == "speculative" else None
+        ),
+        "tokens_per_target_call": result.metrics.tokens_per_target_call,
+        "peak_gpu_memory_gb": _read_peak_gpu_memory_gb(),
+        "generated_text_preview": result.text[:240],
+        "profile": profiler.build_payload(total_wall_time_sec=elapsed),
+    }
+
+
+def _derive_draft_operation_counts(
+    result: GenerationResult,
+    *,
+    draft_supports_rewind: bool,
+) -> dict:
+    traces = result.round_traces
+    proposal_append_token_calls = sum(
+        max(0, len(trace.draft_token_ids) - 1) for trace in traces
+    )
+    rejection_rounds = [trace for trace in traces if trace.correction_token_id is not None]
+    rejection_replay_histogram: dict[str, int] = {}
+    for trace in rejection_rounds:
+        replay_token_count = int((trace.rejection_index or 0) + 1)
+        key = str(replay_token_count)
+        rejection_replay_histogram[key] = rejection_replay_histogram.get(key, 0) + 1
+
+    all_accepted_extra_rounds = sum(trace.extra_token_id is not None for trace in traces)
+    final_round_skipped_catchup = bool(traces and traces[-1].extra_token_id is not None)
+    catchup_calls = max(0, all_accepted_extra_rounds - int(final_round_skipped_catchup))
+    return {
+        "proposal_append_token_calls": proposal_append_token_calls,
+        "rejection_rounds": len(rejection_rounds),
+        "rejection_path_label": (
+            "draft.rejection_recovery_append_token"
+            if draft_supports_rewind
+            else "draft.rejection_replay_append_tokens"
+        ),
+        "rejection_replay_token_histogram": rejection_replay_histogram,
+        "all_accepted_extra_rounds": all_accepted_extra_rounds,
+        "all_accepted_catchup_calls": catchup_calls,
+        "final_round_skipped_catchup": final_round_skipped_catchup,
+        "round_count": len(traces),
+    }
+
+
+def _build_decoder_layer_time_ms_by_label(
+    group_stats_by_label: dict[str, list],
+) -> dict[str, float]:
+    return {
+        label: round(_decoder_layer_time_ms(group_stats), 6)
+        for label, group_stats in group_stats_by_label.items()
+    }
+
+
+def _decoder_layer_time_ms(group_stats: list) -> float:
+    for stat in group_stats:
+        if stat.name == "decoder_layers_total":
+            return stat.total_wall_time_sec * 1000.0
+    return 0.0
+
+
+def _total_decoder_layer_time_ms(group_stats_by_label: dict[str, list]) -> float:
+    return round(
+        sum(_decoder_layer_time_ms(group_stats) for group_stats in group_stats_by_label.values()),
+        6,
+    )
+
+
+def _build_draft_verify_tradeoff_vs_baseline(
+    analysis_by_gamma: dict[str, dict],
+    *,
+    baseline_gamma_text: str,
+) -> dict[str, dict]:
+    baseline = analysis_by_gamma[baseline_gamma_text]
+    baseline_verify_calls = int(baseline["target_verify_calls"])
+    baseline_layer_total_ms = float(baseline["draft_decoder_layer_time_ms_total"])
+    baseline_layer_by_label = {
+        label: float(value)
+        for label, value in baseline["draft_decoder_layer_time_ms_by_label"].items()
+    }
+    comparisons: dict[str, dict] = {}
+    for gamma_text, payload in analysis_by_gamma.items():
+        current_verify_calls = int(payload["target_verify_calls"])
+        current_layer_total_ms = float(payload["draft_decoder_layer_time_ms_total"])
+        saved_verify_calls = baseline_verify_calls - current_verify_calls
+        extra_layer_ms = current_layer_total_ms - baseline_layer_total_ms
+        label_deltas = {
+            label: round(
+                float(payload["draft_decoder_layer_time_ms_by_label"].get(label, 0.0))
+                - baseline_layer_by_label.get(label, 0.0),
+                6,
+            )
+            for label in sorted(
+                set(payload["draft_decoder_layer_time_ms_by_label"]) | set(baseline_layer_by_label)
+            )
+        }
+        comparisons[gamma_text] = {
+            "baseline_gamma": int(baseline_gamma_text),
+            "saved_target_verify_calls_vs_baseline": saved_verify_calls,
+            "extra_draft_decoder_layer_time_ms_vs_baseline": round(extra_layer_ms, 6),
+            "extra_draft_decoder_layer_time_ms_per_saved_target_verify": (
+                round(extra_layer_ms / saved_verify_calls, 6)
+                if saved_verify_calls > 0
+                else None
+            ),
+            "draft_decoder_layer_time_ms_delta_by_label": label_deltas,
+        }
+    return comparisons
+
+
+def _build_shadow_decoder_layer_cost_ms(
+    shadow_operation_costs: dict[str, dict],
+) -> dict[str, float]:
+    costs: dict[str, float] = {}
+    for key, payload in shadow_operation_costs.items():
+        group_stats = payload["module_group_stats"]
+        decoder_layer_stat = next(
+            (stat for stat in group_stats if stat["name"] == "decoder_layers_total"),
+            None,
+        )
+        costs[key] = (
+            float(decoder_layer_stat["avg_wall_time_sec"]) * 1000.0
+            if decoder_layer_stat is not None
+            else 0.0
+        )
+    return costs
+
+
+def _estimate_draft_decoder_layer_time_ms_by_label(
+    operation_counts: dict,
+    *,
+    shadow_decoder_layer_cost_ms: dict[str, float],
+) -> dict[str, float]:
+    proposal_calls = int(operation_counts["proposal_append_token_calls"])
+    catchup_calls = int(operation_counts["all_accepted_catchup_calls"])
+    estimated = {
+        "draft.proposal_append_token": round(
+            proposal_calls * shadow_decoder_layer_cost_ms.get("append_token_1", 0.0),
+            6,
+        ),
+        "draft.all_accepted_catchup_append_tokens": round(
+            catchup_calls * shadow_decoder_layer_cost_ms.get("append_tokens_2", 0.0),
+            6,
+        ),
+    }
+    if operation_counts["rejection_path_label"] == "draft.rejection_recovery_append_token":
+        estimated["draft.rejection_recovery_append_token"] = round(
+            int(operation_counts["rejection_rounds"])
+            * shadow_decoder_layer_cost_ms.get("append_token_1", 0.0),
+            6,
+        )
+    else:
+        replay_total_ms = 0.0
+        for (
+            token_count_text,
+            call_count,
+        ) in operation_counts["rejection_replay_token_histogram"].items():
+            replay_total_ms += int(call_count) * shadow_decoder_layer_cost_ms.get(
+                f"append_tokens_{token_count_text}",
+                0.0,
+            )
+        estimated["draft.rejection_replay_append_tokens"] = round(replay_total_ms, 6)
+    return estimated
+
+
+def _analyze_round_traces(result: GenerationResult) -> dict[str, object]:
+    traces = result.round_traces
+    accepted_counts = [len(trace.accepted_token_ids) for trace in traces]
+    proposal_lengths = [len(trace.draft_token_ids) for trace in traces]
+    rejection_rounds = sum(trace.correction_token_id is not None for trace in traces)
+    extra_token_rounds = sum(trace.extra_token_id is not None for trace in traces)
+    transition_histogram: Counter[str] = Counter()
+    for current_trace, next_trace in zip(traces, traces[1:], strict=False):
+        transition_histogram[
+            f"{len(current_trace.accepted_token_ids)}->{len(next_trace.accepted_token_ids)}"
+        ] += 1
+
+    max_candidate_threshold = max(
+        0,
+        min(
+            max(accepted_counts, default=0),
+            max(proposal_lengths, default=0) - 1,
+        ),
+    )
+    low_accept_candidate_analysis = {
+        str(threshold): _build_low_accept_candidate_summary(
+            traces,
+            max_accepted_tokens=threshold,
+        )
+        for threshold in range(max_candidate_threshold + 1)
+    }
+
+    return {
+        "round_count": len(traces),
+        "accepted_count_histogram": _stringify_counter(Counter(accepted_counts)),
+        "proposal_length_histogram": _stringify_counter(Counter(proposal_lengths)),
+        "round_mode_histogram": _stringify_counter(
+            Counter(trace.round_mode for trace in traces)
+        ),
+        "gating_reason_histogram": _stringify_counter(
+            Counter((trace.gating_reason or "none") for trace in traces)
+        ),
+        "rejection_rounds": rejection_rounds,
+        "extra_token_rounds": extra_token_rounds,
+        "acceptance_transition_histogram": dict(sorted(transition_histogram.items())),
+        "low_accept_candidate_analysis": low_accept_candidate_analysis,
+    }
+
+
+def _build_low_accept_candidate_summary(
+    traces: list,
+    *,
+    max_accepted_tokens: int,
+) -> dict[str, object]:
+    matching_round_indices: list[int] = []
+    matching_round_indices_with_next: list[int] = []
+    next_round_accepted_histogram: Counter[int] = Counter()
+    next_round_full_accept_count = 0
+    next_round_low_accept_count = 0
+
+    for trace_index, trace in enumerate(traces):
+        if not _is_low_accept_candidate_trace(
+            trace,
+            max_accepted_tokens=max_accepted_tokens,
+        ):
+            continue
+        matching_round_indices.append(trace.round_index)
+        if trace_index >= len(traces) - 1:
+            continue
+        matching_round_indices_with_next.append(trace.round_index)
+        next_trace = traces[trace_index + 1]
+        next_round_accepted_count = len(next_trace.accepted_token_ids)
+        next_round_accepted_histogram[next_round_accepted_count] += 1
+        if _is_full_accept_trace(next_trace):
+            next_round_full_accept_count += 1
+        if _is_low_accept_candidate_trace(
+            next_trace,
+            max_accepted_tokens=max_accepted_tokens,
+        ):
+            next_round_low_accept_count += 1
+
+    matching_with_next_round = len(matching_round_indices_with_next)
+    return {
+        "max_accepted_tokens": max_accepted_tokens,
+        "matching_rounds_total": len(matching_round_indices),
+        "matching_round_indices": matching_round_indices,
+        "matching_rounds_with_next_round": matching_with_next_round,
+        "matching_round_indices_with_next_round": matching_round_indices_with_next,
+        "trailing_matching_rounds_without_next_round": (
+            len(matching_round_indices) - matching_with_next_round
+        ),
+        "next_round_accepted_count_histogram": _stringify_counter(
+            next_round_accepted_histogram
+        ),
+        "next_round_full_accept_count": next_round_full_accept_count,
+        "next_round_full_accept_ratio": (
+            round(next_round_full_accept_count / matching_with_next_round, 6)
+            if matching_with_next_round > 0
+            else None
+        ),
+        "next_round_low_accept_count": next_round_low_accept_count,
+        "next_round_low_accept_ratio": (
+            round(next_round_low_accept_count / matching_with_next_round, 6)
+            if matching_with_next_round > 0
+            else None
+        ),
+    }
+
+
+def _is_low_accept_candidate_trace(trace, *, max_accepted_tokens: int) -> bool:
+    return (
+        trace.correction_token_id is not None
+        and len(trace.accepted_token_ids) <= max_accepted_tokens
+    )
+
+
+def _is_full_accept_trace(trace) -> bool:
+    return (
+        trace.correction_token_id is None
+        and len(trace.accepted_token_ids) == len(trace.draft_token_ids)
+    )
+
+
+def _stringify_counter(counter: Counter) -> dict[str, int]:
+    return {str(key): int(counter[key]) for key in sorted(counter)}
+
+
+def _write_benchmark_payload(payload: dict, *, output_dir: str | Path) -> Path:
+    return _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark",
+    )
+
+
+def _write_benchmark_payload_with_prefix(
+    payload: dict,
+    *,
+    output_dir: str | Path,
+    filename_prefix: str,
+) -> Path:
+    output_path = _build_unique_json_output_path(
+        output_dir=output_dir,
+        filename_prefix=filename_prefix,
+    )
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output_path
+
+
+def _write_profile_payload(payload: dict, *, output_dir: str | Path) -> Path:
+    output_path = _build_unique_json_output_path(
+        output_dir=output_dir,
+        filename_prefix="profile",
+    )
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output_path
+
+
+def _build_unique_json_output_path(
+    *,
+    output_dir: str | Path,
+    filename_prefix: str,
+    timestamp_text: str | None = None,
+) -> Path:
+    output_root = Path(output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+    resolved_timestamp = timestamp_text or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output_path = output_root / f"{filename_prefix}_{resolved_timestamp}.json"
+    collision_index = 1
+    while output_path.exists():
+        output_path = output_root / (
+            f"{filename_prefix}_{resolved_timestamp}_{collision_index}.json"
+        )
+        collision_index += 1
+    return output_path
+
+
+def _release_models(*models) -> None:
+    for model in models:
+        del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _synchronize_cuda() -> None:
+    if not torch.cuda.is_available():
+        return
+    for device_index in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(device_index)
+
+
+def _reset_peak_memory_stats() -> None:
+    if not torch.cuda.is_available():
+        return
+    for device_index in range(torch.cuda.device_count()):
+        torch.cuda.reset_peak_memory_stats(device_index)
+
+
+def _read_peak_gpu_memory_gb() -> float | None:
+    if not torch.cuda.is_available():
+        return None
+    total_bytes = 0
+    for device_index in range(torch.cuda.device_count()):
+        total_bytes += torch.cuda.max_memory_allocated(device_index)
+    return round(total_bytes / (1024**3), 4)
+
+
+def _measure_benchmark_run(
+    *,
+    mode: str,
+    run_once,
+) -> tuple[BenchmarkRunResult, GenerationResult]:
+    _reset_peak_memory_stats()
+    _synchronize_cuda()
+    started = time.perf_counter()
+    result = run_once()
+    _synchronize_cuda()
+    elapsed = time.perf_counter() - started
+    return (
+        BenchmarkRunResult(
+            mode=mode,
+            generated_tokens=len(result.generated_token_ids),
+            wall_time_sec=elapsed,
+            tokens_per_sec=(len(result.generated_token_ids) / elapsed if elapsed > 0 else 0.0),
+            target_model_calls=result.metrics.target_model_calls,
+            draft_model_calls=result.metrics.draft_model_calls,
+            acceptance_rate=result.metrics.acceptance_rate if mode == "speculative" else None,
+            tokens_per_target_call=result.metrics.tokens_per_target_call,
+            peak_gpu_memory_gb=_read_peak_gpu_memory_gb(),
+            generated_text_preview=result.text[:240],
+        ),
+        result,
+    )
+
+
+def _summarize_benchmark_runs(runs: list[BenchmarkRunResult]) -> BenchmarkRunResult:
+    if not runs:
+        raise ValueError("Expected at least one benchmark run to summarize.")
+    return BenchmarkRunResult(
+        mode=runs[0].mode,
+        generated_tokens=_rounded_mean(run.generated_tokens for run in runs),
+        wall_time_sec=_mean(run.wall_time_sec for run in runs),
+        tokens_per_sec=_mean(run.tokens_per_sec for run in runs),
+        target_model_calls=_rounded_mean(run.target_model_calls for run in runs),
+        draft_model_calls=_rounded_mean(run.draft_model_calls for run in runs),
+        acceptance_rate=_mean_optional(run.acceptance_rate for run in runs),
+        tokens_per_target_call=_mean(run.tokens_per_target_call for run in runs),
+        peak_gpu_memory_gb=_mean_optional(run.peak_gpu_memory_gb for run in runs),
+        generated_text_preview=runs[0].generated_text_preview,
+    )
+
+
+def _order_scenarios_for_cycle(
+    scenarios: list[BenchmarkScenarioDefinition],
+    cycle_index: int,
+) -> list[BenchmarkScenarioDefinition]:
+    if cycle_index % 2 == 0:
+        return list(scenarios)
+    return list(reversed(scenarios))
+
+
+def _build_correctness(
+    target: HFModelAdapter,
+    target_only: GenerationResult,
+    speculative: GenerationResult,
+) -> BenchmarkCorrectness:
+    return BenchmarkCorrectness(
+        token_ids_match=speculative.generated_token_ids == target_only.generated_token_ids,
+        generated_text_match=(
+            target.decode(speculative.generated_token_ids)
+            == target.decode(target_only.generated_token_ids)
+        ),
+        full_text_match=speculative.text == target_only.text,
+    )
+
+
+def _build_comparison_against_target_only(
+    *,
+    target_only: BenchmarkRunResult,
+    speculative: BenchmarkRunResult,
+) -> BenchmarkComparison:
+    return BenchmarkComparison(
+        speedup_vs_target_only=(
+            target_only.wall_time_sec / speculative.wall_time_sec
+            if speculative.wall_time_sec > 0
+            else 0.0
+        ),
+        tokens_per_sec_ratio=(
+            speculative.tokens_per_sec / target_only.tokens_per_sec
+            if target_only.tokens_per_sec > 0
+            else 0.0
+        ),
+        target_call_reduction_ratio=(
+            1.0
+            - (speculative.target_model_calls / target_only.target_model_calls)
+            if target_only.target_model_calls > 0
+            else 0.0
+        ),
+        extra_peak_gpu_memory_gb=_optional_difference(
+            speculative.peak_gpu_memory_gb,
+            target_only.peak_gpu_memory_gb,
+        ),
+    )
+
+
+def _build_logit_gap_compare_variant_decode_configs(
+    decode_config: DecodeConfig,
+    *,
+    heuristic_threshold: float | None = None,
+    heuristic_start_step: int | None = None,
+) -> dict[str, DecodeConfig]:
+    resolved_threshold = (
+        decode_config.proposal_logit_gap_threshold
+        if heuristic_threshold is None
+        else float(heuristic_threshold)
+    )
+    if resolved_threshold is None:
+        raise ValueError(
+            "Logit-gap compare benchmark requires decode.proposal_logit_gap_threshold."
+        )
+    resolved_start_step = (
+        decode_config.proposal_logit_gap_start_step
+        if heuristic_start_step is None
+        else int(heuristic_start_step)
+    )
+    logit_gap_on = replace(
+        decode_config,
+        proposal_logit_gap_threshold=resolved_threshold,
+        proposal_logit_gap_start_step=resolved_start_step,
+    )
+    return {
+        "logit_gap_on": logit_gap_on,
+        "logit_gap_off": replace(
+            logit_gap_on,
+            proposal_logit_gap_threshold=None,
+            proposal_logit_gap_start_step=1,
+        ),
+    }
+
+
+def _build_round_gating_compare_variant_decode_configs(
+    decode_config: DecodeConfig,
+) -> dict[str, DecodeConfig]:
+    return {
+        "after_correction_off": replace(
+            decode_config,
+            round_single_step_after_correction=False,
+        ),
+        "after_correction_on": replace(
+            decode_config,
+            round_single_step_after_correction=True,
+        ),
+    }
+
+
+def _build_draft_layer_sweep_variant_model_configs(
+    draft_model_config: HFModelConfig,
+    *,
+    max_decoder_layers: list[int],
+) -> dict[str, HFModelConfig]:
+    variants = {
+        "base_draft": draft_model_config,
+    }
+    for layer_count in max_decoder_layers:
+        variants[f"layers_{layer_count}"] = replace(
+            draft_model_config,
+            max_decoder_layers=layer_count,
+        )
+    return variants
+
+
+def _build_logit_gap_effect_vs_off(
+    *,
+    logit_gap_on: BenchmarkRunResult,
+    logit_gap_off: BenchmarkRunResult,
+) -> dict[str, float | int | None]:
+    return {
+        "wall_time_sec_saved_by_logit_gap_on": round(
+            logit_gap_off.wall_time_sec - logit_gap_on.wall_time_sec,
+            6,
+        ),
+        "tokens_per_sec_ratio_logit_gap_on_vs_off": round(
+            (
+                logit_gap_on.tokens_per_sec / logit_gap_off.tokens_per_sec
+                if logit_gap_off.tokens_per_sec > 0
+                else 0.0
+            ),
+            6,
+        ),
+        "target_model_calls_added_by_logit_gap_on": (
+            logit_gap_on.target_model_calls - logit_gap_off.target_model_calls
+        ),
+        "draft_model_calls_saved_by_logit_gap_on": (
+            logit_gap_off.draft_model_calls - logit_gap_on.draft_model_calls
+        ),
+        "acceptance_rate_delta_logit_gap_on_vs_off": (
+            None
+            if (
+                logit_gap_on.acceptance_rate is None
+                or logit_gap_off.acceptance_rate is None
+            )
+            else round(
+                logit_gap_on.acceptance_rate - logit_gap_off.acceptance_rate,
+                6,
+            )
+        ),
+    }
+
+
+def _build_round_gating_effect_vs_off(
+    *,
+    after_correction_on: BenchmarkRunResult,
+    after_correction_off: BenchmarkRunResult,
+) -> dict[str, float | int | None]:
+    return {
+        "wall_time_sec_added_by_after_correction_on": round(
+            after_correction_on.wall_time_sec - after_correction_off.wall_time_sec,
+            6,
+        ),
+        "tokens_per_sec_ratio_after_correction_on_vs_off": round(
+            (
+                after_correction_on.tokens_per_sec / after_correction_off.tokens_per_sec
+                if after_correction_off.tokens_per_sec > 0
+                else 0.0
+            ),
+            6,
+        ),
+        "target_model_calls_added_by_after_correction_on": (
+            after_correction_on.target_model_calls - after_correction_off.target_model_calls
+        ),
+        "draft_model_calls_added_by_after_correction_on": (
+            after_correction_on.draft_model_calls - after_correction_off.draft_model_calls
+        ),
+        "acceptance_rate_delta_after_correction_on_vs_off": (
+            None
+            if (
+                after_correction_on.acceptance_rate is None
+                or after_correction_off.acceptance_rate is None
+            )
+            else round(
+                after_correction_on.acceptance_rate
+                - after_correction_off.acceptance_rate,
+                6,
+            )
+        ),
+    }
+
+
+def _normalize_gamma_values(gamma_values: list[int]) -> list[int]:
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for gamma in gamma_values:
+        value = int(gamma)
+        if value <= 0:
+            raise ValueError("gamma values must be > 0")
+        if value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
+    if not normalized:
+        raise ValueError("Provide at least one gamma value.")
+    return normalized
+
+
+def _normalize_positive_int_values(
+    values: list[int],
+    *,
+    value_label: str,
+) -> list[int]:
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for raw_value in values:
+        value = int(raw_value)
+        if value <= 0:
+            raise ValueError(f"{value_label} values must be > 0")
+        if value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
+    if not normalized:
+        raise ValueError(f"Provide at least one {value_label} value.")
+    return normalized
+
+
+def _mean(values) -> float:
+    data = list(values)
+    return float(statistics.mean(data))
+
+
+def _rounded_mean(values) -> int:
+    return int(round(_mean(values)))
+
+
+def _mean_optional(values) -> float | None:
+    data = [value for value in values if value is not None]
+    if not data:
+        return None
+    return float(statistics.mean(data))
+
+
+def _std(values) -> float:
+    data = list(values)
+    if len(data) <= 1:
+        return 0.0
+    return float(statistics.stdev(data))
+
+
+def _optional_difference(left: float | None, right: float | None) -> float | None:
+    if left is None or right is None:
+        return None
+    return left - right
+
+
+def _measure_prompt_length_tokens(config: TransformersRunConfig) -> int:
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    try:
+        return len(target.encode(config.prompt))
+    finally:
+        _release_models(target)
+
+
+def _measure_correctness(config: TransformersRunConfig) -> BenchmarkCorrectness:
+    draft = HFModelAdapter.from_pretrained(config.draft_model)
+    target = HFModelAdapter.from_pretrained(config.target_model)
+    prompt_ids = target.encode(config.prompt)
+    decoder = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=config.decode,
+        sampling_config=config.sampling,
+        seed=config.seed,
+    )
+
+    try:
+        target_only = generate_autoregressive_result(
+            target,
+            prompt_ids,
+            decode_config=config.decode,
+            sampling_config=config.sampling,
+            seed=config.seed,
+        )
+        return _build_correctness(
+            target,
+            target_only,
+            decoder.generate(prompt_ids, collect_traces=False),
+        )
+    finally:
+        _release_models(draft, target)

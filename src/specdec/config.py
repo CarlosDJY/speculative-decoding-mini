@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import yaml
+
+SamplingStrategy = Literal["greedy", "multinomial"]
+RuntimeKind = Literal["transformers", "vllm"]
+TargetVerifyMode = Literal["incremental", "cached_batched"]
+HFCacheImplementation = Literal["dynamic", "static"]
+HFQuantizationMode = Literal["bitsandbytes_8bit", "bitsandbytes_4bit"]
+
+
+@dataclass(frozen=True)
+class SamplingConfig:
+    strategy: SamplingStrategy = "greedy"
+    temperature: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.strategy not in {"greedy", "multinomial"}:
+            raise ValueError(f"Unsupported sampling strategy: {self.strategy}")
+        if self.temperature <= 0:
+            raise ValueError("temperature must be > 0")
+
+
+@dataclass(frozen=True)
+class DecodeConfig:
+    gamma: int = 4
+    adaptive_gamma_min: int | None = None
+    adaptive_gamma_max: int | None = None
+    proposal_logit_gap_threshold: float | None = None
+    proposal_logit_gap_start_step: int = 1
+    round_single_step_after_correction: bool = False
+    round_single_step_logit_gap_threshold: float | None = None
+    round_single_step_after_zero_accept_rounds: int | None = None
+    round_single_step_after_low_accept_rounds: int | None = None
+    round_single_step_low_accept_max_accepted_tokens: int = 1
+    round_single_step_cooldown_rounds: int = 1
+    max_new_tokens: int = 32
+    stop_on_eos: bool = True
+    target_verify_mode: TargetVerifyMode = "incremental"
+
+    def __post_init__(self) -> None:
+        if self.gamma <= 0:
+            raise ValueError("gamma must be > 0")
+        if self.adaptive_gamma_min is not None and self.adaptive_gamma_min <= 0:
+            raise ValueError("adaptive_gamma_min must be > 0 when provided")
+        if self.adaptive_gamma_max is not None and self.adaptive_gamma_max <= 0:
+            raise ValueError("adaptive_gamma_max must be > 0 when provided")
+        if (self.adaptive_gamma_min is None) != (self.adaptive_gamma_max is None):
+            raise ValueError(
+                "adaptive_gamma_min and adaptive_gamma_max must either both be set or both be null"
+            )
+        if (
+            self.adaptive_gamma_min is not None
+            and self.adaptive_gamma_max is not None
+            and self.adaptive_gamma_min > self.adaptive_gamma_max
+        ):
+            raise ValueError("adaptive_gamma_min must be <= adaptive_gamma_max")
+        if (
+            self.adaptive_gamma_min is not None
+            and self.adaptive_gamma_max is not None
+            and not (self.adaptive_gamma_min <= self.gamma <= self.adaptive_gamma_max)
+        ):
+            raise ValueError(
+                "gamma must lie within [adaptive_gamma_min, adaptive_gamma_max] "
+                "when adaptive gamma is enabled"
+            )
+        if self.proposal_logit_gap_threshold is not None and (
+            self.proposal_logit_gap_threshold <= 0.0
+        ):
+            raise ValueError("proposal_logit_gap_threshold must be > 0 when provided.")
+        if self.proposal_logit_gap_start_step <= 0:
+            raise ValueError("proposal_logit_gap_start_step must be > 0.")
+        if self.round_single_step_logit_gap_threshold is not None and (
+            self.round_single_step_logit_gap_threshold <= 0.0
+        ):
+            raise ValueError(
+                "round_single_step_logit_gap_threshold must be > 0 when provided."
+            )
+        if self.round_single_step_after_zero_accept_rounds is not None and (
+            self.round_single_step_after_zero_accept_rounds <= 0
+        ):
+            raise ValueError(
+                "round_single_step_after_zero_accept_rounds must be > 0 when provided."
+            )
+        if self.round_single_step_after_low_accept_rounds is not None and (
+            self.round_single_step_after_low_accept_rounds <= 0
+        ):
+            raise ValueError(
+                "round_single_step_after_low_accept_rounds must be > 0 when provided."
+            )
+        if self.round_single_step_low_accept_max_accepted_tokens < 0:
+            raise ValueError(
+                "round_single_step_low_accept_max_accepted_tokens must be >= 0."
+            )
+        if self.round_single_step_cooldown_rounds <= 0:
+            raise ValueError("round_single_step_cooldown_rounds must be > 0.")
+        if self.max_new_tokens <= 0:
+            raise ValueError("max_new_tokens must be > 0")
+        if self.target_verify_mode not in {"incremental", "cached_batched"}:
+            raise ValueError(
+                "target_verify_mode must be one of: incremental, cached_batched"
+            )
+
+
+@dataclass(frozen=True)
+class HFModelConfig:
+    model_name: str
+    device_map: str = "auto"
+    torch_dtype: str = "auto"
+    trust_remote_code: bool = False
+    local_files_only: bool = False
+    quantization: HFQuantizationMode | None = None
+    max_decoder_layers: int | None = None
+    cache_implementation: HFCacheImplementation = "dynamic"
+    max_cache_len: int | None = None
+    compile_enabled: bool = False
+    compile_fullgraph: bool = False
+    compile_dynamic: bool | None = None
+    compile_backend: str = "inductor"
+    compile_mode: str | None = "reduce-overhead"
+
+    def __post_init__(self) -> None:
+        if self.quantization not in {None, "bitsandbytes_8bit", "bitsandbytes_4bit"}:
+            raise ValueError(
+                "quantization must be one of: bitsandbytes_8bit, bitsandbytes_4bit, null"
+            )
+        if self.max_decoder_layers is not None and self.max_decoder_layers <= 0:
+            raise ValueError("max_decoder_layers must be > 0 when provided")
+        if self.cache_implementation not in {"dynamic", "static"}:
+            raise ValueError(
+                "cache_implementation must be one of: dynamic, static"
+            )
+        if self.max_cache_len is not None and self.max_cache_len <= 0:
+            raise ValueError("max_cache_len must be > 0 when provided")
+        if not self.compile_backend.strip():
+            raise ValueError("compile_backend must not be empty")
+        if self.compile_enabled and self.cache_implementation != "static":
+            raise ValueError(
+                "compile_enabled requires cache_implementation='static'."
+            )
+        if self.compile_enabled and self.quantization is not None:
+            raise ValueError(
+                "compile_enabled with quantization is currently unsupported on the "
+                "maintained HF-native path. Disable compile or quantization."
+            )
+        if self.compile_mode is not None and not isinstance(self.compile_mode, str):
+            raise ValueError("compile_mode must be a string or null.")
+        if isinstance(self.compile_mode, str) and not self.compile_mode.strip():
+            raise ValueError("compile_mode must not be empty when provided")
+
+
+@dataclass(frozen=True)
+class TransformersRunConfig:
+    runtime: RuntimeKind
+    draft_model: HFModelConfig
+    target_model: HFModelConfig
+    decode: DecodeConfig
+    sampling: SamplingConfig
+    prompt: str
+    seed: int = 7
+
+
+def load_transformers_run_config(path: str | Path) -> TransformersRunConfig:
+    config_path = Path(path)
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Config file must contain a YAML mapping: {config_path}")
+
+    runtime = data.get("runtime", "transformers")
+    if runtime != "transformers":
+        raise ValueError(
+            "This command currently supports only `runtime: transformers`. "
+            "Use vLLM later for serving and benchmarking, not as the first backend "
+            "for the custom speculative decoder core."
+        )
+
+    return TransformersRunConfig(
+        runtime=runtime,
+        draft_model=_load_hf_model_config(data, key="draft_model"),
+        target_model=_load_hf_model_config(data, key="target_model"),
+        decode=_load_decode_config(data),
+        sampling=_load_sampling_config(data),
+        prompt=_load_prompt(data),
+        seed=int(data.get("seed", 7)),
+    )
+
+
+def _load_hf_model_config(data: dict, *, key: str) -> HFModelConfig:
+    raw = data.get(key)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Missing or invalid `{key}` section in config.")
+    return HFModelConfig(
+        model_name=str(raw["model_name"]),
+        device_map=str(raw.get("device_map", "auto")),
+        torch_dtype=str(raw.get("torch_dtype", "auto")),
+        trust_remote_code=bool(raw.get("trust_remote_code", False)),
+        local_files_only=bool(raw.get("local_files_only", False)),
+        quantization=_load_optional_choice_str(
+            raw,
+            key="quantization",
+            allowed_values={"bitsandbytes_8bit", "bitsandbytes_4bit"},
+        ),
+        max_decoder_layers=_load_optional_int(raw, key="max_decoder_layers"),
+        cache_implementation=str(raw.get("cache_implementation", "dynamic")),
+        max_cache_len=(
+            None
+            if raw.get("max_cache_len") is None
+            else int(raw.get("max_cache_len"))
+        ),
+        compile_enabled=bool(raw.get("compile_enabled", False)),
+        compile_fullgraph=bool(raw.get("compile_fullgraph", False)),
+        compile_dynamic=_load_optional_bool(raw, key="compile_dynamic"),
+        compile_backend=str(raw.get("compile_backend", "inductor")),
+        compile_mode=_load_optional_str(
+            raw,
+            key="compile_mode",
+            default="reduce-overhead",
+        ),
+    )
+
+
+def _load_decode_config(data: dict) -> DecodeConfig:
+    raw = data.get("decode", {})
+    if not isinstance(raw, dict):
+        raise ValueError("`decode` section must be a mapping.")
+    return DecodeConfig(
+        gamma=int(raw.get("gamma", 4)),
+        adaptive_gamma_min=_load_optional_int(raw, key="adaptive_gamma_min"),
+        adaptive_gamma_max=_load_optional_int(raw, key="adaptive_gamma_max"),
+        proposal_logit_gap_threshold=_load_optional_float(
+            raw,
+            key="proposal_logit_gap_threshold",
+        ),
+        proposal_logit_gap_start_step=int(raw.get("proposal_logit_gap_start_step", 1)),
+        round_single_step_after_correction=bool(
+            raw.get("round_single_step_after_correction", False)
+        ),
+        round_single_step_logit_gap_threshold=_load_optional_float(
+            raw,
+            key="round_single_step_logit_gap_threshold",
+        ),
+        round_single_step_after_zero_accept_rounds=_load_optional_int(
+            raw,
+            key="round_single_step_after_zero_accept_rounds",
+        ),
+        round_single_step_after_low_accept_rounds=_load_optional_int(
+            raw,
+            key="round_single_step_after_low_accept_rounds",
+        ),
+        round_single_step_low_accept_max_accepted_tokens=int(
+            raw.get("round_single_step_low_accept_max_accepted_tokens", 1)
+        ),
+        round_single_step_cooldown_rounds=int(
+            raw.get("round_single_step_cooldown_rounds", 1)
+        ),
+        max_new_tokens=int(raw.get("max_new_tokens", 32)),
+        stop_on_eos=bool(raw.get("stop_on_eos", True)),
+        target_verify_mode=str(raw.get("target_verify_mode", "incremental")),
+    )
+
+
+def _load_sampling_config(data: dict) -> SamplingConfig:
+    raw = data.get("sampling", {})
+    if not isinstance(raw, dict):
+        raise ValueError("`sampling` section must be a mapping.")
+    return SamplingConfig(
+        strategy=str(raw.get("strategy", "greedy")),
+        temperature=float(raw.get("temperature", 1.0)),
+    )
+
+
+def _load_prompt(data: dict) -> str:
+    prompt = data.get("prompt", "")
+    if not isinstance(prompt, str):
+        raise ValueError("`prompt` must be a string.")
+    if not prompt.strip():
+        raise ValueError("`prompt` must not be empty for Hugging Face runs.")
+    return prompt
+
+
+def _load_optional_bool(data: dict, *, key: str) -> bool | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"`{key}` must be a boolean or null.")
+    return value
+
+
+def _load_optional_str(data: dict, *, key: str, default: str) -> str | None:
+    if key not in data:
+        return default
+    value = data[key]
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"`{key}` must be a string or null.")
+    return value
+
+
+def _load_optional_choice_str(
+    data: dict,
+    *,
+    key: str,
+    allowed_values: set[str],
+) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"`{key}` must be a string or null.")
+    if value not in allowed_values:
+        allowed = ", ".join(sorted(allowed_values))
+        raise ValueError(f"`{key}` must be one of: {allowed}.")
+    return value
+
+
+def _load_optional_int(data: dict, *, key: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int):
+        raise ValueError(f"`{key}` must be an integer or null.")
+    return value
+
+
+def _load_optional_float(data: dict, *, key: str) -> float | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"`{key}` must be a float or null.")
+    return float(value)

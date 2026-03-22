@@ -1,0 +1,49 @@
+runtime: transformers
+
+# Public cache-probing pair for quick validation:
+# - draft: HuggingFaceTB/SmolLM2-135M
+# - target: HuggingFaceTB/SmolLM2-1.7B
+# Why this pair:
+# - same family, standard decoder-only transformer path
+# - no manual license gate on Hugging Face
+# - much cheaper than the Qwen pair for cache-semantic experiments
+
+draft_model:
+  model_name: HuggingFaceTB/SmolLM2-135M
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  # Experimental draft runtime shaping knobs:
+  # max_decoder_layers: 12
+  # quantization: bitsandbytes_8bit
+
+target_model:
+  model_name: HuggingFaceTB/SmolLM2-1.7B
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+
+decode:
+  gamma: 2
+  # Optional round-level conservative fallback:
+  # after a corrected token, run the next round in single-step mode
+  # instead of a full speculative chunk.
+  # round_single_step_after_correction: true
+  # Experimental greedy-only round-start gate:
+  # if the current draft top1-top2 logit gap is below this threshold,
+  # run a single-step round instead of a multi-token speculative round.
+  # This is currently kept off on the maintained HF cached-batched real-model path
+  # because it is not yet correctness-safe there.
+  # round_single_step_logit_gap_threshold: 1.0
+  max_new_tokens: 64
+  stop_on_eos: true
+  target_verify_mode: cached_batched
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7
