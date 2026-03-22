@@ -1075,51 +1075,38 @@
   - kept the previously confirmed `fv42 + schedule3 + quality_weight 0.5`
     controller as the active speculative baseline
 
-## 2026-03-23: rejected `after_full_accept_draft_append_ms` follow-up
+## 2026-03-23: `after_full_accept_draft_append_ms` follow-up also looked negative
 
-- Prototyped a softer controller-side continuation penalty:
+- Continued the same controller objective:
+  - reduce draft single-token continuation after an `after_full_accept` round
+    state
+- Reused the existing round-controller knob:
   - `proposal_cost_model_after_full_accept_draft_append_ms`
-- Goal:
-  - after a fully accepted round, keep the controller in expected-cost mode but
-    price extra draft continuation more aggressively instead of using a hard stop
-- Coarse shared-process sweep artifact:
+- Intended semantics:
+  - keep the controller fully inside the expected-cost objective
+  - but charge a higher draft continuation cost only for
+    `after_full_accept -> next round` transitions
+- This was meant to be a softer, more principled alternative to the rejected
+  `after_full_accept_margin_ms` guardrail
+
+### Earlier coarse and narrow sweeps
+
+- Artifacts:
   - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_sweep_summary.json`
-- Main coarse sweep read-back:
+  - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_narrow_sweep_summary.json`
+- Main read-back from that earlier pass:
   - maintained baseline controller:
-    - `~2.6244 s`
     - `27` target calls
     - `43` draft calls
-  - `after_full_accept_draft_append_ms = 29.5`:
-    - `~2.9110 s`
+  - a representative inflated-price point such as `29.5`:
     - `31` target calls
     - `41` draft calls
   - larger values were worse
-- Follow-up narrow sweep artifact:
-  - `outputs/analysis/after_full_accept_draft_append_cost_20260323/after_full_accept_draft_append_narrow_sweep_summary.json`
 - Caveat:
-  - the narrow sweep showed obvious system-level timing distortion, so it is not
-    trustworthy as a final ranking source
-- Decision:
-  - removed this experiment from the working tree
-  - did not create a maintained config for it
-  - kept the `fv42 + schedule3 + quality_weight 0.5` controller as the active
-    speculative baseline
+  - the narrow sweep already showed obvious timing distortion, so it was not good
+    enough to serve as a final ranking source
 
-## 2026-03-23: `after_full_accept_draft_append_ms` sweeps also looked negative
-
-- Continued along the same controller goal:
-  - reduce draft single-token continuation specifically after an
-    `after_full_accept` round state
-- Reused the already-implemented round-controller knob:
-  - `proposal_cost_model_after_full_accept_draft_append_ms`
-- Semantics of this knob:
-  - keep the main draft append price unchanged
-  - but charge a higher continuation cost only when the next round starts from an
-    `after_full_accept` state
-- This is more principled than the rejected hard guardrail because it stays inside
-  the expected-cost objective instead of overriding the chosen plan afterward
-
-### Wide sweep
+### Additional wide sweep
 
 - Artifact:
   - `outputs/analysis/after_full_accept_draft_append_ms_sweep_20260323/after_full_accept_draft_append_ms_sweep_20260323_035959_325429.json`
@@ -1141,13 +1128,8 @@
     - `36` target calls
     - `35` draft calls
     - `82.86%` acceptance
-- Interpretation:
-  - inflating continuation price after full-accept does reduce draft work
-  - but it does so mainly by forcing substantially more target verifies
-  - that is the same structural failure mode we already saw from the
-    `after_full_accept_margin_ms` guardrail
 
-### Near-base sweep
+### Additional near-base sweep
 
 - Artifact:
   - `outputs/analysis/after_full_accept_draft_append_ms_near_base_sweep_20260323/after_full_accept_draft_append_ms_near_base_sweep_20260323_041441_467474.json`
@@ -1163,20 +1145,66 @@
   - `28.5+`:
     - again moved to `31` target calls and `41` draft calls
     - and stayed worse than the base controller
+
+### Combined interpretation
+
+- Raising the after-full-accept continuation price does reduce some draft work.
+- But it repeatedly does so by increasing target verify frequency and lowering
+  acceptance.
+- That is the same structural failure mode we already saw from the rejected
+  `after_full_accept_margin_ms` guardrail.
 - Important measurement caveat:
   - these multi-variant sweeps had badly inflated absolute wall-clock numbers
     compared with the cleaner 3-way shared-process compare runner
-  - so the absolute seconds in these artifacts should not replace the maintained
-    benchmark baseline
-  - the directional conclusion is still useful because every tested value moved in
-    the wrong direction or stayed neutral-to-worse
+  - so their absolute seconds should not replace the maintained benchmark
+    baseline
+  - the directional conclusion is still useful because every tested value was
+    neutral-to-worse
 
 ### Decision
 
 - Do not promote `proposal_cost_model_after_full_accept_draft_append_ms` into a
   maintained config.
-- Treat scalar after-full-accept continuation inflation as another negative result.
+- Treat scalar after-full-accept continuation inflation as another negative
+  result.
 - Better next-step framing:
-  - do not keep pushing on scalar after-full-accept penalties
-  - instead look for a more selective controller feature that only suppresses truly
+  - stop pushing on scalar after-full-accept penalties
+  - look for a more selective controller feature that only suppresses truly
     low-value continuation cases
+
+## 2026-03-23: align `best_total_score` with observed-gap first-future-step logic
+
+- Found a controller inconsistency in the working tree:
+  - `greedy_marginal` already used the last observed proposal gap to estimate the
+    first unobserved future-step acceptance
+  - but `best_total_score` had still been using the unconditional future prior for
+    that same first future step
+- Fixed [decoder.py](d:/Code/python/Speculative%20Decoding/src/specdec/decoder.py):
+  - `best_total_score` now also routes its first future-step acceptance estimate
+    through the observed-gap calibration path
+- Why this matters:
+  - this is exactly the controller decision boundary we keep caring about when the
+    live choice is effectively `stop at 1` vs `continue to 2`
+  - so even if the macro benchmark win is small, this makes the controller logic
+    internally more consistent and better aligned with the calibration artifact
+- Validation:
+  - `C:\Users\1\.conda\envs\specdec\python.exe -m pytest tests/test_decoder_greedy.py tests/test_config_loader.py tests/test_benchmarking.py`
+  - `97 passed`
+  - `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+- Real-model follow-up compares:
+  - artifacts:
+    - `outputs/analysis/best_total_observed_gap_followup_20260323/benchmark_proposal_policy_compare_20260323_042146_287608.json`
+    - `outputs/analysis/best_total_observed_gap_followup_20260323/benchmark_proposal_policy_compare_20260323_043200_341510.json`
+  - read-back:
+    - both compares kept the same macro controller structure:
+      - `27` target calls
+      - `43` draft calls
+    - both compares also kept the controller ahead of heuristic
+  - paired delta:
+    - observed controller win vs heuristic:
+      - about `20 - 27 ms` mean across the two 7-run confirms
+    - correctness stayed intact
+- Honest interpretation:
+  - this fix did not obviously change the maintained prompt-level macro call counts
+  - but it preserves the controller's heuristic lead while removing a modeling
+    inconsistency

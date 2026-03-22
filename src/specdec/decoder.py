@@ -1083,6 +1083,7 @@ class SpeculativeDecoder:
     def _select_best_total_score_round_level_cost_model_plan(
         self,
         *,
+        observed_proposal_logit_gaps: Sequence[float],
         observed_cumulative_accept_probabilities: Sequence[float],
         proposal_length_cap: int,
         remaining_generation_budget: int,
@@ -1095,18 +1096,34 @@ class SpeculativeDecoder:
         for total_length in range(observed_count, proposal_length_cap + 1):
             cumulative_accept_probabilities = list(observed_cumulative_accept_probabilities)
             for future_step_index in range(observed_count + 1, total_length + 1):
-                future_accept_probability, future_context_key = (
-                    self._estimate_round_level_future_accept_probability(
-                        previous_round_state_label=previous_round_state_label,
-                        step_index=future_step_index,
-                        quality_adjustment=quality_adjustment,
-                        previous_cumulative_accept_probability=(
-                            cumulative_accept_probabilities[-1]
-                            if cumulative_accept_probabilities
-                            else None
-                        ),
+                if future_step_index == observed_count + 1 and observed_proposal_logit_gaps:
+                    future_accept_probability, future_context_key = (
+                        self._estimate_round_level_future_accept_probability_from_observed_gap(
+                            previous_round_state_label=previous_round_state_label,
+                            observed_step_index=observed_count,
+                            observed_gap=observed_proposal_logit_gaps[-1],
+                            future_step_index=future_step_index,
+                            quality_adjustment=quality_adjustment,
+                            previous_cumulative_accept_probability=(
+                                cumulative_accept_probabilities[-1]
+                                if cumulative_accept_probabilities
+                                else None
+                            ),
+                        )
                     )
-                )
+                else:
+                    future_accept_probability, future_context_key = (
+                        self._estimate_round_level_future_accept_probability(
+                            previous_round_state_label=previous_round_state_label,
+                            step_index=future_step_index,
+                            quality_adjustment=quality_adjustment,
+                            previous_cumulative_accept_probability=(
+                                cumulative_accept_probabilities[-1]
+                                if cumulative_accept_probabilities
+                                else None
+                            ),
+                        )
+                    )
                 cumulative_accept_probabilities.append(future_accept_probability)
                 if acceptance_context_key is None:
                     acceptance_context_key = future_context_key
@@ -1325,6 +1342,7 @@ class SpeculativeDecoder:
                 best_score_ms,
                 future_acceptance_context_key,
             ) = self._select_best_total_score_round_level_cost_model_plan(
+                observed_proposal_logit_gaps=observed_proposal_logit_gaps,
                 observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
                 proposal_length_cap=proposal_length_cap,
                 remaining_generation_budget=remaining_generation_budget,

@@ -789,7 +789,7 @@ def test_round_level_future_accept_probability_clamps_to_previous_cumulative_pro
     assert future_accept_probability == pytest.approx(0.4)
 
 
-def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mode(
+def test_round_level_cost_model_controller_uses_observed_gap_for_first_future_step(
     tmp_path,
 ) -> None:
     draft, target = _build_identical_batched_count_models()
@@ -839,12 +839,12 @@ def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mo
     )
 
     common_kwargs = dict(
-        gamma=3,
+        gamma=2,
         proposal_cost_model_controller=True,
         proposal_cost_model_mode="round",
         proposal_cost_model_draft_append_ms=1.0,
         proposal_cost_model_future_token_value_ms=25.0,
-        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 6.0, 6.0],
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 6.0],
         proposal_cost_model_acceptance_calibration_path=str(calibration_path),
         max_new_tokens=6,
         target_verify_mode="cached_batched",
@@ -862,7 +862,7 @@ def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mo
         seed=7,
     )._select_round_level_cost_model_plan(
         observed_proposal_logit_gaps=[8.0],
-        proposal_length_cap=3,
+        proposal_length_cap=2,
         remaining_generation_budget=6,
         previous_round_state_label="after_full_accept",
     )
@@ -877,12 +877,13 @@ def test_round_level_cost_model_controller_supports_greedy_marginal_selection_mo
         seed=7,
     )._select_round_level_cost_model_plan(
         observed_proposal_logit_gaps=[8.0],
-        proposal_length_cap=3,
+        proposal_length_cap=2,
         remaining_generation_budget=6,
         previous_round_state_label="after_full_accept",
     )
 
-    assert best_total_plan.selected_total_length == 3
+    assert best_total_plan.selected_total_length == 1
+    assert best_total_plan.best_score_ms == best_total_plan.stop_score_ms
     assert greedy_marginal_plan.selected_total_length == 1
     assert greedy_marginal_plan.round_selection_mode == "greedy_marginal"
     assert greedy_marginal_plan.best_score_ms == greedy_marginal_plan.stop_score_ms
