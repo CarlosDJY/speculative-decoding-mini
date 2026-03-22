@@ -57,6 +57,14 @@ class InterleavedBenchmarkResult:
     cycle_orders: list[list[str]]
 
 
+@dataclass(frozen=True)
+class ProposalPolicyJointSearchVariantSpec:
+    name: str
+    future_token_value_ms: float
+    verify_cost_schedule_index: int
+    verify_cost_schedule_ms_by_proposal_length: tuple[float, ...]
+
+
 def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str, object]:
     return {
         "max_new_tokens": config.decode.max_new_tokens,
@@ -110,6 +118,43 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
         "sampling_strategy": config.sampling.strategy,
         "temperature": config.sampling.temperature,
         "seed": config.seed,
+    }
+
+
+def _heuristic_decode_config_payload(decode_config: DecodeConfig) -> dict[str, object]:
+    return {
+        "proposal_logit_gap_threshold": decode_config.proposal_logit_gap_threshold,
+        "proposal_logit_gap_start_step": decode_config.proposal_logit_gap_start_step,
+        "proposal_cost_model_controller": decode_config.proposal_cost_model_controller,
+    }
+
+
+def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict[str, object]:
+    return {
+        "proposal_cost_model_controller": decode_config.proposal_cost_model_controller,
+        "proposal_cost_model_mode": decode_config.proposal_cost_model_mode,
+        "proposal_cost_model_draft_append_ms": (
+            decode_config.proposal_cost_model_draft_append_ms
+        ),
+        "proposal_cost_model_future_token_value_ms": (
+            decode_config.proposal_cost_model_future_token_value_ms
+        ),
+        "proposal_cost_model_target_verify_ms": (
+            decode_config.proposal_cost_model_target_verify_ms
+        ),
+        "proposal_cost_model_target_verify_ms_by_proposal_length": (
+            decode_config.proposal_cost_model_target_verify_ms_by_proposal_length
+        ),
+        "proposal_cost_model_acceptance_calibration_path": (
+            decode_config.proposal_cost_model_acceptance_calibration_path
+        ),
+        "proposal_cost_model_gap_logit_midpoint": (
+            decode_config.proposal_cost_model_gap_logit_midpoint
+        ),
+        "proposal_cost_model_gap_logit_scale": (
+            decode_config.proposal_cost_model_gap_logit_scale
+        ),
+        "proposal_cost_model_margin_ms": decode_config.proposal_cost_model_margin_ms,
     }
 
 
@@ -708,49 +753,10 @@ def benchmark_transformers_proposal_policy_compare_configs(
                 ),
             },
             "variant_decode_configs": {
-                "heuristic": {
-                    "proposal_logit_gap_threshold": (
-                        heuristic_config.decode.proposal_logit_gap_threshold
-                    ),
-                    "proposal_logit_gap_start_step": (
-                        heuristic_config.decode.proposal_logit_gap_start_step
-                    ),
-                    "proposal_cost_model_controller": (
-                        heuristic_config.decode.proposal_cost_model_controller
-                    ),
-                },
-                "round_controller": {
-                    "proposal_cost_model_controller": (
-                        round_controller_config.decode.proposal_cost_model_controller
-                    ),
-                    "proposal_cost_model_mode": (
-                        round_controller_config.decode.proposal_cost_model_mode
-                    ),
-                    "proposal_cost_model_draft_append_ms": (
-                        round_controller_config.decode.proposal_cost_model_draft_append_ms
-                    ),
-                    "proposal_cost_model_future_token_value_ms": (
-                        round_controller_config.decode.proposal_cost_model_future_token_value_ms
-                    ),
-                    "proposal_cost_model_target_verify_ms": (
-                        round_controller_config.decode.proposal_cost_model_target_verify_ms
-                    ),
-                    "proposal_cost_model_target_verify_ms_by_proposal_length": (
-                        round_controller_config.decode.proposal_cost_model_target_verify_ms_by_proposal_length
-                    ),
-                    "proposal_cost_model_acceptance_calibration_path": (
-                        round_controller_config.decode.proposal_cost_model_acceptance_calibration_path
-                    ),
-                    "proposal_cost_model_gap_logit_midpoint": (
-                        round_controller_config.decode.proposal_cost_model_gap_logit_midpoint
-                    ),
-                    "proposal_cost_model_gap_logit_scale": (
-                        round_controller_config.decode.proposal_cost_model_gap_logit_scale
-                    ),
-                    "proposal_cost_model_margin_ms": (
-                        round_controller_config.decode.proposal_cost_model_margin_ms
-                    ),
-                },
+                "heuristic": _heuristic_decode_config_payload(heuristic_config.decode),
+                "round_controller": _round_controller_decode_config_payload(
+                    round_controller_config.decode
+                ),
             },
             "target_only": asdict(target_only.summary),
             "target_only_runs": [asdict(run) for run in target_only.runs],
@@ -777,6 +783,278 @@ def benchmark_transformers_proposal_policy_compare_configs(
         payload,
         output_dir=output_dir,
         filename_prefix="benchmark_proposal_policy_compare",
+    )
+    return payload, output_path
+
+
+def benchmark_transformers_proposal_policy_joint_search_configs(
+    heuristic_config: TransformersRunConfig,
+    round_controller_config: TransformersRunConfig,
+    *,
+    future_token_value_ms_values: list[float],
+    verify_cost_schedules_ms_by_proposal_length: list[list[float]],
+    warmup_runs: int = 1,
+    repeat_runs: int = 3,
+    output_dir: str | Path = "outputs/analysis/proposal_policy_joint_search",
+) -> tuple[dict, Path]:
+    if repeat_runs <= 0:
+        raise ValueError("repeat_runs must be > 0")
+    if warmup_runs < 0:
+        raise ValueError("warmup_runs must be >= 0")
+
+    shared_config = _validate_proposal_policy_compare_configs(
+        heuristic_config=heuristic_config,
+        round_controller_config=round_controller_config,
+    )
+    if round_controller_config.decode.proposal_cost_model_mode != "round":
+        raise ValueError(
+            "Proposal-policy joint search currently requires "
+            "decode.proposal_cost_model_mode='round'."
+        )
+
+    normalized_future_token_values = _normalize_positive_float_values(
+        future_token_value_ms_values,
+        value_label="future_token_value_ms",
+    )
+    normalized_verify_cost_schedules = _normalize_verify_cost_schedules(
+        verify_cost_schedules_ms_by_proposal_length
+    )
+    variant_specs = _build_proposal_policy_joint_search_variant_specs(
+        normalized_future_token_values,
+        normalized_verify_cost_schedules,
+    )
+
+    started = time.perf_counter()
+    draft = HFModelAdapter.from_pretrained(shared_config.draft_model)
+    target = HFModelAdapter.from_pretrained(shared_config.target_model)
+    model_load_sec = time.perf_counter() - started
+    prompt_ids = target.encode(shared_config.prompt)
+
+    decoders: dict[str, SpeculativeDecoder] = {
+        "heuristic": SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=heuristic_config.decode,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        )
+    }
+    variant_decode_configs: dict[str, DecodeConfig] = {}
+    for spec in variant_specs:
+        variant_decode_config = replace(
+            round_controller_config.decode,
+            proposal_cost_model_future_token_value_ms=spec.future_token_value_ms,
+            proposal_cost_model_target_verify_ms=None,
+            proposal_cost_model_target_verify_ms_by_proposal_length=list(
+                spec.verify_cost_schedule_ms_by_proposal_length
+            ),
+        )
+        variant_decode_configs[spec.name] = variant_decode_config
+        decoders[spec.name] = SpeculativeDecoder(
+            draft,
+            target,
+            decode_config=variant_decode_config,
+            sampling_config=shared_config.sampling,
+            seed=shared_config.seed,
+        )
+
+    scenarios = [
+        BenchmarkScenarioDefinition(
+            name="target_only",
+            mode="target_only",
+            run_once=lambda: generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=shared_config.decode,
+                sampling_config=shared_config.sampling,
+                seed=shared_config.seed,
+            ),
+        ),
+        BenchmarkScenarioDefinition(
+            name="speculative_heuristic",
+            mode="speculative",
+            run_once=lambda: decoders["heuristic"].generate(
+                prompt_ids,
+                collect_traces=False,
+            ),
+        ),
+        *[
+            BenchmarkScenarioDefinition(
+                name=f"speculative_{spec.name}",
+                mode="speculative",
+                run_once=lambda decoder=decoders[spec.name]: decoder.generate(
+                    prompt_ids,
+                    collect_traces=False,
+                ),
+            )
+            for spec in variant_specs
+        ],
+    ]
+
+    try:
+        interleaved = _run_interleaved_benchmark_scenarios(
+            scenarios,
+            warmup_runs=warmup_runs,
+            repeat_runs=repeat_runs,
+        )
+        target_only = interleaved.scenarios["target_only"]
+        target_only_first = interleaved.first_results["target_only"]
+        heuristic = interleaved.scenarios["speculative_heuristic"]
+        heuristic_correctness = _build_correctness(
+            target,
+            target_only_first,
+            interleaved.first_results["speculative_heuristic"],
+        )
+        joint_variants: dict[str, dict] = {}
+        ranking_rows: list[dict[str, object]] = []
+
+        for spec in variant_specs:
+            scenario_key = f"speculative_{spec.name}"
+            scenario = interleaved.scenarios[scenario_key]
+            comparison_vs_target_only = _build_comparison_against_target_only(
+                target_only=target_only.summary,
+                speculative=scenario.summary,
+            )
+            correctness = _build_correctness(
+                target,
+                target_only_first,
+                interleaved.first_results[scenario_key],
+            )
+            effect_vs_heuristic = _build_round_controller_effect_vs_heuristic(
+                heuristic=heuristic.summary,
+                round_controller=scenario.summary,
+            )
+            joint_variants[spec.name] = {
+                "future_token_value_ms": spec.future_token_value_ms,
+                "verify_cost_schedule_index": spec.verify_cost_schedule_index,
+                "proposal_cost_model_target_verify_ms_by_proposal_length": list(
+                    spec.verify_cost_schedule_ms_by_proposal_length
+                ),
+                "decode_config": _round_controller_decode_config_payload(
+                    variant_decode_configs[spec.name]
+                ),
+                "summary": asdict(scenario.summary),
+                "runs": [asdict(run) for run in scenario.runs],
+                "stats": {
+                    "wall_time_std_sec": scenario.wall_time_std_sec,
+                    "tokens_per_sec_std": scenario.tokens_per_sec_std,
+                    "model_load_sec": model_load_sec,
+                },
+                "comparison_vs_target_only": asdict(comparison_vs_target_only),
+                "correctness": asdict(correctness),
+                "effect_vs_heuristic": effect_vs_heuristic,
+            }
+            ranking_rows.append(
+                {
+                    "variant_name": spec.name,
+                    "future_token_value_ms": spec.future_token_value_ms,
+                    "verify_cost_schedule_index": spec.verify_cost_schedule_index,
+                    "proposal_cost_model_target_verify_ms_by_proposal_length": list(
+                        spec.verify_cost_schedule_ms_by_proposal_length
+                    ),
+                    "wall_time_sec": scenario.summary.wall_time_sec,
+                    "tokens_per_sec": scenario.summary.tokens_per_sec,
+                    "target_model_calls": scenario.summary.target_model_calls,
+                    "draft_model_calls": scenario.summary.draft_model_calls,
+                    "acceptance_rate": scenario.summary.acceptance_rate,
+                    "wall_time_sec_saved_vs_heuristic": effect_vs_heuristic[
+                        "wall_time_sec_saved_by_round_controller"
+                    ],
+                    "wall_time_sec_saved_vs_target_only": round(
+                        target_only.summary.wall_time_sec - scenario.summary.wall_time_sec,
+                        6,
+                    ),
+                    "tokens_per_sec_ratio_vs_heuristic": effect_vs_heuristic[
+                        "tokens_per_sec_ratio_round_controller_vs_heuristic"
+                    ],
+                }
+            )
+
+        ranking_rows.sort(
+            key=lambda row: (
+                float(row["wall_time_sec"]),
+                -float(row["tokens_per_sec"]),
+                int(row["target_model_calls"]),
+                int(row["draft_model_calls"]),
+                str(row["variant_name"]),
+            )
+        )
+        for rank, row in enumerate(ranking_rows, start=1):
+            row["rank_by_wall_time_sec"] = rank
+
+        payload = {
+            "config": {
+                "runtime": shared_config.runtime,
+                "prompt": shared_config.prompt,
+                "prompt_length_tokens": len(prompt_ids),
+                "gamma": shared_config.decode.gamma,
+                **_shared_generation_config_payload(shared_config),
+                "warmup_runs": warmup_runs,
+                "repeat_runs": repeat_runs,
+                "target_only_reference_kernel": resolve_target_only_reference_kernel(
+                    shared_config.decode
+                ),
+                "draft_model": shared_config.draft_model.model_name,
+                "target_model": shared_config.target_model.model_name,
+                "draft_cache_implementation": shared_config.draft_model.cache_implementation,
+                "draft_compile_enabled": shared_config.draft_model.compile_enabled,
+                "draft_compile_backend": shared_config.draft_model.compile_backend,
+                "draft_compile_mode": shared_config.draft_model.compile_mode,
+                "target_cache_implementation": shared_config.target_model.cache_implementation,
+                "target_compile_enabled": shared_config.target_model.compile_enabled,
+                "target_compile_backend": shared_config.target_model.compile_backend,
+                "target_compile_mode": shared_config.target_model.compile_mode,
+                "comparison_baseline_variant": "heuristic",
+                "future_token_value_ms_values": normalized_future_token_values,
+                "verify_cost_schedules_ms_by_proposal_length": [
+                    list(schedule) for schedule in normalized_verify_cost_schedules
+                ],
+                "joint_variant_count": len(variant_specs),
+                "measurement_style": (
+                    "single_process_shared_models_interleaved_proposal_policy_joint_search"
+                ),
+            },
+            "heuristic_decode_config": _heuristic_decode_config_payload(
+                heuristic_config.decode
+            ),
+            "round_controller_base_decode_config": _round_controller_decode_config_payload(
+                round_controller_config.decode
+            ),
+            "target_only": asdict(target_only.summary),
+            "target_only_runs": [asdict(run) for run in target_only.runs],
+            "target_only_stats": {
+                "wall_time_std_sec": target_only.wall_time_std_sec,
+                "tokens_per_sec_std": target_only.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "heuristic": asdict(heuristic.summary),
+            "heuristic_runs": [asdict(run) for run in heuristic.runs],
+            "heuristic_stats": {
+                "wall_time_std_sec": heuristic.wall_time_std_sec,
+                "tokens_per_sec_std": heuristic.tokens_per_sec_std,
+                "model_load_sec": model_load_sec,
+            },
+            "heuristic_vs_target_only": asdict(
+                _build_comparison_against_target_only(
+                    target_only=target_only.summary,
+                    speculative=heuristic.summary,
+                )
+            ),
+            "heuristic_correctness": asdict(heuristic_correctness),
+            "joint_variants": joint_variants,
+            "ranked_variants_by_wall_time_sec": ranking_rows,
+            "best_variant_by_wall_time_sec": (
+                None if not ranking_rows else ranking_rows[0]
+            ),
+            "measurement_cycles": interleaved.cycle_orders,
+        }
+    finally:
+        _release_models(draft, target)
+
+    output_path = _write_benchmark_payload_with_prefix(
+        payload,
+        output_dir=output_dir,
+        filename_prefix="benchmark_proposal_policy_joint_search",
     )
     return payload, output_path
 
@@ -2480,6 +2758,79 @@ def _build_round_controller_effect_vs_heuristic(
             )
         ),
     }
+
+
+def _format_positive_float_slug(value: float) -> str:
+    text = f"{float(value):.6f}".rstrip("0").rstrip(".")
+    if not text:
+        text = "0"
+    return text.replace(".", "_")
+
+
+def _normalize_positive_float_values(
+    values: list[float],
+    *,
+    value_label: str,
+) -> list[float]:
+    normalized: list[float] = []
+    seen: set[float] = set()
+    for raw_value in values:
+        value = float(raw_value)
+        if value <= 0.0:
+            raise ValueError(f"{value_label} values must be > 0")
+        if value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
+    if not normalized:
+        raise ValueError(f"Provide at least one {value_label} value.")
+    return normalized
+
+
+def _normalize_verify_cost_schedules(
+    schedules: list[list[float]],
+) -> list[tuple[float, ...]]:
+    normalized: list[tuple[float, ...]] = []
+    seen: set[tuple[float, ...]] = set()
+    for schedule in schedules:
+        normalized_schedule = tuple(float(value) for value in schedule)
+        if not normalized_schedule:
+            raise ValueError("verify_cost_schedules must not contain empty schedules.")
+        for value in normalized_schedule:
+            if value < 0.0:
+                raise ValueError("verify_cost_schedules values must be >= 0.")
+        if normalized_schedule in seen:
+            continue
+        seen.add(normalized_schedule)
+        normalized.append(normalized_schedule)
+    if not normalized:
+        raise ValueError("Provide at least one verify cost schedule.")
+    return normalized
+
+
+def _build_proposal_policy_joint_search_variant_specs(
+    future_token_value_ms_values: list[float],
+    verify_cost_schedules_ms_by_proposal_length: list[tuple[float, ...]],
+) -> list[ProposalPolicyJointSearchVariantSpec]:
+    variants: list[ProposalPolicyJointSearchVariantSpec] = []
+    for schedule_index, schedule in enumerate(
+        verify_cost_schedules_ms_by_proposal_length,
+        start=1,
+    ):
+        for future_token_value_ms in future_token_value_ms_values:
+            variants.append(
+                ProposalPolicyJointSearchVariantSpec(
+                    name=(
+                        "fv_"
+                        f"{_format_positive_float_slug(future_token_value_ms)}"
+                        f"__schedule_{schedule_index}"
+                    ),
+                    future_token_value_ms=future_token_value_ms,
+                    verify_cost_schedule_index=schedule_index,
+                    verify_cost_schedule_ms_by_proposal_length=schedule,
+                )
+            )
+    return variants
 
 
 def _normalize_gamma_values(gamma_values: list[int]) -> list[int]:

@@ -651,3 +651,73 @@
   - runtime deep dive
   - system-level follow-up
   - proposal-policy/controller evolution
+
+## Session: 2026-03-22 Proposal-Policy Joint Search
+
+### Actions taken
+- Added a new shared-process proposal-policy joint search runner for:
+  - `target_only`
+  - `heuristic`
+  - multiple round-controller variants in one interleaved schedule
+- Added:
+  - `src/specdec/benchmarking.py`
+    - `benchmark_transformers_proposal_policy_joint_search_configs(...)`
+    - normalization helpers for:
+      - `future_token_value_ms`
+      - verify-cost schedules
+    - variant ranking by wall-clock
+- Added:
+  - `src/specdec/cli.py`
+    - `benchmark-proposal-policy-joint-search-config`
+- Added unit tests for:
+  - float search-axis normalization
+  - verify schedule normalization
+  - joint-search payload construction
+- Validated:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests/test_benchmarking.py tests/test_config_loader.py tests/test_decoder_greedy.py`
+    - pass
+- Ran a real-model pilot joint search on:
+  - heuristic config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_heuristic_gap_1_0.yaml`
+  - controller base config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_tuned_fv40_20260322.yaml`
+- Pilot search space:
+  - `future_token_value_ms`
+    - `35.0`
+    - `40.0`
+    - `45.0`
+  - verify-cost schedules:
+    - `[16.6073, 21.5955]`
+    - `[18.4525, 23.9950]`
+    - `[20.2978, 26.3945]`
+
+### Main artifacts
+- `outputs/analysis/proposal_policy_joint_search/benchmark_proposal_policy_joint_search_20260322_222130_298500.json`
+- `.codex/research/proposal_policy_joint_search_20260322.md`
+
+### Outcome
+- The repo now has a maintained proposal-policy joint search tool rather than a
+  one-off scalar sweep flow.
+- On the first real-model 3x3 pilot grid:
+  - no controller variant beat the heuristic baseline on wall-clock
+  - the best controller point was:
+    - `future_token_value_ms = 45.0`
+    - verify schedule:
+      - `[16.6073, 21.5955]`
+  - that point reduced target calls:
+    - `27 vs 29`
+  - but still lost on wall-clock:
+    - about `+0.024 s` slower than heuristic
+- The top controller points all clustered around:
+  - `future_token_value_ms = 45.0`
+- Verify-cost schedule mattered, but within this narrow bracket it was not the
+  primary driver of ranking.
+
+### Updated next-step framing
+- Keep the joint-search runner and use it as the main policy-evaluation harness.
+- Expand verify-cost search beyond simple uniform rescaling.
+- Consider the next controller iteration as:
+  - better quality / acceptance modeling
+  - not just more scalar retuning

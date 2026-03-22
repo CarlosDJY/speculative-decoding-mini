@@ -22,6 +22,7 @@ from .benchmarking import (
     benchmark_transformers_gamma_sweep_config,
     benchmark_transformers_logit_gap_compare_config,
     benchmark_transformers_proposal_policy_compare_configs,
+    benchmark_transformers_proposal_policy_joint_search_configs,
     benchmark_transformers_round_gating_compare_config,
     calibrate_transformers_acceptance_model_config,
     profile_transformers_config,
@@ -43,6 +44,29 @@ from .probing import (
 
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
 console = Console()
+
+
+def _parse_float_schedule_option(raw_value: str) -> list[float]:
+    text = raw_value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if not text:
+        raise typer.BadParameter("Verify cost schedule must not be empty.")
+
+    values: list[float] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            raise typer.BadParameter(
+                "Verify cost schedule entries must be comma-separated floats."
+            )
+        try:
+            values.append(float(token))
+        except ValueError as exc:
+            raise typer.BadParameter(
+                f"Invalid verify cost schedule value: {token}"
+            ) from exc
+    return values
 
 
 @app.command("check-env")
@@ -712,6 +736,121 @@ def benchmark_proposal_policy_compare_config(
 
     console.print(table)
     console.print(effect_table)
+    console.print(f"Saved benchmark JSON to: {output_path}")
+    console.print_json(json.dumps(payload, ensure_ascii=False))
+
+
+@app.command("benchmark-proposal-policy-joint-search-config")
+def benchmark_proposal_policy_joint_search_config(
+    heuristic_config: Annotated[Path, typer.Option(help="Heuristic YAML config file.")],
+    round_controller_config: Annotated[
+        Path, typer.Option(help="Round-controller YAML config file.")
+    ],
+    future_token_value_ms: Annotated[
+        list[float],
+        typer.Option(
+            help=(
+                "Candidate proposal_cost_model_future_token_value_ms values. "
+                "Repeat this option for multiple values."
+            )
+        ),
+    ],
+    verify_cost_schedule: Annotated[
+        list[str],
+        typer.Option(
+            help=(
+                "Candidate verify-cost schedules as comma-separated floats, "
+                "for example: --verify-cost-schedule 18.4,24.0"
+            )
+        ),
+    ],
+    warmup_runs: Annotated[int, typer.Option(help="Number of warmup runs per scenario.")] = 1,
+    repeat_runs: Annotated[int, typer.Option(help="Number of measured runs per scenario.")] = 3,
+    output_dir: Annotated[Path, typer.Option(help="Directory for benchmark JSON output.")] = Path(
+        "outputs/analysis/proposal_policy_joint_search"
+    ),
+) -> None:
+    heuristic = load_transformers_run_config(heuristic_config)
+    round_controller = load_transformers_run_config(round_controller_config)
+    verify_cost_schedules = [
+        _parse_float_schedule_option(raw_value) for raw_value in verify_cost_schedule
+    ]
+    payload, output_path = benchmark_transformers_proposal_policy_joint_search_configs(
+        heuristic,
+        round_controller,
+        future_token_value_ms_values=future_token_value_ms,
+        verify_cost_schedules_ms_by_proposal_length=verify_cost_schedules,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        output_dir=output_dir,
+    )
+
+    baseline_table = Table(title="Proposal-Policy Joint Search Baselines")
+    baseline_table.add_column("Scenario")
+    baseline_table.add_column("Wall Time (s)")
+    baseline_table.add_column("Tokens/s")
+    baseline_table.add_column("Target Calls")
+    baseline_table.add_column("Draft Calls")
+    baseline_table.add_column("Acceptance")
+
+    target_only = payload["target_only"]
+    heuristic_run = payload["heuristic"]
+    baseline_table.add_row(
+        "target_only",
+        f'{target_only["wall_time_sec"]:.3f}',
+        f'{target_only["tokens_per_sec"]:.3f}',
+        str(target_only["target_model_calls"]),
+        str(target_only["draft_model_calls"]),
+        "N/A",
+    )
+    baseline_table.add_row(
+        "heuristic",
+        f'{heuristic_run["wall_time_sec"]:.3f}',
+        f'{heuristic_run["tokens_per_sec"]:.3f}',
+        str(heuristic_run["target_model_calls"]),
+        str(heuristic_run["draft_model_calls"]),
+        (
+            "N/A"
+            if heuristic_run["acceptance_rate"] is None
+            else f'{heuristic_run["acceptance_rate"]:.2%}'
+        ),
+    )
+
+    ranking_table = Table(title="Proposal-Policy Joint Search Ranking")
+    ranking_table.add_column("Rank")
+    ranking_table.add_column("Variant")
+    ranking_table.add_column("Future Value (ms)")
+    ranking_table.add_column("Verify Schedule")
+    ranking_table.add_column("Wall Time (s)")
+    ranking_table.add_column("Δ vs Heuristic (s)")
+    ranking_table.add_column("Tokens/s")
+    ranking_table.add_column("Target Calls")
+    ranking_table.add_column("Draft Calls")
+    ranking_table.add_column("Acceptance")
+
+    for row in payload["ranked_variants_by_wall_time_sec"]:
+        acceptance = (
+            "N/A" if row["acceptance_rate"] is None else f'{row["acceptance_rate"]:.2%}'
+        )
+        verify_schedule = ",".join(
+            f"{value:.4f}"
+            for value in row["proposal_cost_model_target_verify_ms_by_proposal_length"]
+        )
+        ranking_table.add_row(
+            str(row["rank_by_wall_time_sec"]),
+            str(row["variant_name"]),
+            f'{row["future_token_value_ms"]:.4f}',
+            verify_schedule,
+            f'{row["wall_time_sec"]:.3f}',
+            f'{row["wall_time_sec_saved_vs_heuristic"]:.6f}',
+            f'{row["tokens_per_sec"]:.3f}',
+            str(row["target_model_calls"]),
+            str(row["draft_model_calls"]),
+            acceptance,
+        )
+
+    console.print(baseline_table)
+    console.print(ranking_table)
     console.print(f"Saved benchmark JSON to: {output_path}")
     console.print_json(json.dumps(payload, ensure_ascii=False))
 

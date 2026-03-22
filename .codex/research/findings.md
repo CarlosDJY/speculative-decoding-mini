@@ -2743,3 +2743,43 @@
     hardware once the future-step prior is fixed.
 - New saved config:
   - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_tuned_fv40_20260322.yaml`
+
+## 2026-03-22 Proposal-Policy Joint Search Addendum
+
+- Added a maintained shared-process joint search runner for:
+  - `future_token_value_ms`
+  - `proposal_cost_model_target_verify_ms_by_proposal_length`
+- New benchmark entrypoint:
+  - `benchmark_transformers_proposal_policy_joint_search_configs(...)`
+- New CLI command:
+  - `benchmark-proposal-policy-joint-search-config`
+- Real-model pilot artifact:
+  - `outputs/analysis/proposal_policy_joint_search/benchmark_proposal_policy_joint_search_20260322_222130_298500.json`
+- Pilot grid:
+  - `future_token_value_ms`:
+    - `35.0`
+    - `40.0`
+    - `45.0`
+  - verify schedules:
+    - `[16.6073, 21.5955]`
+    - `[18.4525, 23.9950]`
+    - `[20.2978, 26.3945]`
+- Best controller point in this grid:
+  - `future_token_value_ms = 45.0`
+  - verify schedule:
+    - `[16.6073, 21.5955]`
+- Baseline comparison:
+  - heuristic:
+    - `~2.3106 s`
+    - `target_calls = 29`
+    - `draft_calls = 41`
+  - best controller:
+    - `~2.3347 s`
+    - `target_calls = 27`
+    - `draft_calls = 44`
+- Main interpretation:
+  - joint search is worth keeping because it exposes cross-axis sensitivity that
+    scalar sweeps hide
+  - but on the current maintained stack, jointly retuning these two scalar cost
+    axes is still not enough to beat the heuristic baseline robustly
+  - target-call reduction still does not guarantee wall-clock improvement

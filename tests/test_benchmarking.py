@@ -17,13 +17,16 @@ from specdec.benchmarking import (
     _derive_draft_operation_counts,
     _estimate_draft_decoder_layer_time_ms_by_label,
     _normalize_gamma_values,
+    _normalize_positive_float_values,
     _normalize_positive_int_values,
+    _normalize_verify_cost_schedules,
     _order_scenarios_for_cycle,
     _shared_generation_config_payload,
     _validate_proposal_policy_compare_configs,
     benchmark_transformers_draft_layer_sweep_config,
     benchmark_transformers_logit_gap_compare_config,
     benchmark_transformers_proposal_policy_compare_configs,
+    benchmark_transformers_proposal_policy_joint_search_configs,
     benchmark_transformers_round_gating_compare_config,
 )
 from specdec.config import DecodeConfig, HFModelConfig, SamplingConfig, TransformersRunConfig
@@ -45,6 +48,22 @@ def test_normalize_gamma_values_rejects_empty_input() -> None:
 
 def test_normalize_positive_int_values_validates_and_deduplicates() -> None:
     assert _normalize_positive_int_values([16, 8, 16], value_label="layers") == [16, 8]
+
+
+def test_normalize_positive_float_values_validates_and_deduplicates() -> None:
+    assert _normalize_positive_float_values([40.0, 45.0, 40.0], value_label="fv") == [
+        40.0,
+        45.0,
+    ]
+
+
+def test_normalize_verify_cost_schedules_validates_and_deduplicates() -> None:
+    assert _normalize_verify_cost_schedules(
+        [[18.4, 24.0], [18.4, 24.0], [17.5, 22.1]]
+    ) == [
+        (18.4, 24.0),
+        (17.5, 22.1),
+    ]
 
 
 def test_build_round_gating_compare_variant_decode_configs_toggles_after_correction() -> None:
@@ -930,6 +949,201 @@ def test_benchmark_transformers_proposal_policy_compare_configs_builds_payload(
         == 2
     )
     assert output_path == tmp_path / "benchmark_proposal_policy_compare.json"
+
+
+def test_benchmark_transformers_proposal_policy_joint_search_configs_builds_payload(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    import specdec.benchmarking as benchmarking
+
+    heuristic_config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_logit_gap_threshold=1.0,
+            proposal_logit_gap_start_step=1,
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Speculative decoding is",
+        seed=7,
+    )
+    round_controller_config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=40.0,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Speculative decoding is",
+        seed=7,
+    )
+
+    class FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def encode(self, text: str) -> list[int]:
+            return [1, 2, 3, 4]
+
+        def decode(self, token_ids: list[int]) -> str:
+            return " ".join(str(token_id) for token_id in token_ids)
+
+    class FakeDecoder:
+        def __init__(self, *args, decode_config, **kwargs) -> None:
+            self.decode_config = decode_config
+
+        def generate(self, prompt_ids, collect_traces=False):
+            return _make_generation_result([5, 6, 7])
+
+    monkeypatch.setattr(
+        benchmarking.HFModelAdapter,
+        "from_pretrained",
+        classmethod(lambda cls, model_config: FakeAdapter(model_config.model_name)),
+    )
+    monkeypatch.setattr(benchmarking, "SpeculativeDecoder", FakeDecoder)
+    monkeypatch.setattr(benchmarking, "_release_models", lambda *args: None)
+    monkeypatch.setattr(
+        benchmarking,
+        "_write_benchmark_payload_with_prefix",
+        lambda payload, output_dir, filename_prefix: tmp_path / f"{filename_prefix}.json",
+    )
+
+    def fake_run_interleaved(scenarios, *, warmup_runs, repeat_runs):
+        expected_names = [
+            "target_only",
+            "speculative_heuristic",
+            "speculative_fv_40__schedule_1",
+            "speculative_fv_45__schedule_1",
+            "speculative_fv_40__schedule_2",
+            "speculative_fv_45__schedule_2",
+        ]
+        assert [scenario.name for scenario in scenarios] == expected_names
+        return InterleavedBenchmarkResult(
+            scenarios={
+                "target_only": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="target_only",
+                        wall_time_sec=1.50,
+                        tokens_per_sec=42.7,
+                        target_model_calls=64,
+                        draft_model_calls=0,
+                        acceptance_rate=None,
+                    )
+                ),
+                "speculative_heuristic": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.70,
+                        tokens_per_sec=37.0,
+                        target_model_calls=29,
+                        draft_model_calls=41,
+                        acceptance_rate=0.90,
+                    )
+                ),
+                "speculative_fv_40__schedule_1": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.68,
+                        tokens_per_sec=38.0,
+                        target_model_calls=28,
+                        draft_model_calls=42,
+                        acceptance_rate=0.89,
+                    )
+                ),
+                "speculative_fv_45__schedule_1": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.74,
+                        tokens_per_sec=36.0,
+                        target_model_calls=27,
+                        draft_model_calls=44,
+                        acceptance_rate=0.87,
+                    )
+                ),
+                "speculative_fv_40__schedule_2": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.66,
+                        tokens_per_sec=38.5,
+                        target_model_calls=30,
+                        draft_model_calls=40,
+                        acceptance_rate=0.85,
+                    )
+                ),
+                "speculative_fv_45__schedule_2": _make_benchmark_scenario(
+                    _make_benchmark_run(
+                        mode="speculative",
+                        wall_time_sec=1.72,
+                        tokens_per_sec=36.8,
+                        target_model_calls=29,
+                        draft_model_calls=43,
+                        acceptance_rate=0.86,
+                    )
+                ),
+            },
+            first_results={
+                "target_only": _make_generation_result([5, 6, 7]),
+                "speculative_heuristic": _make_generation_result([5, 6, 7]),
+                "speculative_fv_40__schedule_1": _make_generation_result([5, 6, 7]),
+                "speculative_fv_45__schedule_1": _make_generation_result([5, 6, 7]),
+                "speculative_fv_40__schedule_2": _make_generation_result([5, 6, 7]),
+                "speculative_fv_45__schedule_2": _make_generation_result([5, 6, 7]),
+            },
+            cycle_orders=[expected_names],
+        )
+
+    monkeypatch.setattr(benchmarking, "_run_interleaved_benchmark_scenarios", fake_run_interleaved)
+
+    payload, output_path = benchmark_transformers_proposal_policy_joint_search_configs(
+        heuristic_config,
+        round_controller_config,
+        future_token_value_ms_values=[40.0, 45.0],
+        verify_cost_schedules_ms_by_proposal_length=[
+            [18.4, 24.0],
+            [17.0, 22.0],
+        ],
+        warmup_runs=1,
+        repeat_runs=2,
+        output_dir=tmp_path,
+    )
+
+    assert payload["config"]["measurement_style"].endswith("proposal_policy_joint_search")
+    assert payload["config"]["joint_variant_count"] == 4
+    assert payload["best_variant_by_wall_time_sec"]["variant_name"] == "fv_40__schedule_2"
+    assert (
+        payload["joint_variants"]["fv_40__schedule_1"]["decode_config"][
+            "proposal_cost_model_future_token_value_ms"
+        ]
+        == 40.0
+    )
+    assert (
+        payload["joint_variants"]["fv_40__schedule_2"][
+            "proposal_cost_model_target_verify_ms_by_proposal_length"
+        ]
+        == [17.0, 22.0]
+    )
+    assert (
+        payload["joint_variants"]["fv_40__schedule_2"]["effect_vs_heuristic"][
+            "wall_time_sec_saved_by_round_controller"
+        ]
+        == 0.04
+    )
+    assert payload["ranked_variants_by_wall_time_sec"][0]["rank_by_wall_time_sec"] == 1
+    assert output_path == tmp_path / "benchmark_proposal_policy_joint_search.json"
 
 
 def test_benchmark_transformers_draft_layer_sweep_config_builds_payload(
