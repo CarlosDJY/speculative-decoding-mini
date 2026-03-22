@@ -3468,3 +3468,77 @@
     rebuilding target cache state from prefix
   - but this is not a universal fix for the full mismatch set
   - so the next fix should be more selective than “refresh every round”
+
+## 2026-03-23 Selective Refresh Attempt On Live Cache Corruption
+
+- Implemented and tested a narrower repair attempt on the maintained HF-native
+  greedy cached-batched path:
+  - only refresh the target verification session from
+    `target_session.prefix_token_ids`
+  - only when:
+    - deterministic greedy verify is active
+    - target cache supports rewind
+    - `deferred_target_token_id is not None`
+- Important engineering detail from the spike:
+  - a refresh is not useful if the refreshed verification session is only used
+    transiently for logits
+  - to affect later rounds, the refreshed verification session must also be
+    allowed to become the new maintained live target session after verify
+
+### Real-model spot check
+
+- On the four key prompts:
+  - `prompt_3`
+    - still mismatched
+  - `prompt_6`
+    - repaired against `exact_full_forward`
+  - `prompt_9`
+    - repaired against both references
+  - `prompt_10`
+    - still mismatched
+
+### Prompt-set compare outcome
+
+- Compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_selective_refresh/benchmark_proposal_policy_prompt_set_compare_20260323_100940_165894.json`
+- Aggregate correctness vs `exact_full_forward`:
+  - heuristic:
+    - stayed at `6 / 10`
+  - gain-vs-stop:
+    - improved to `7 / 10`
+  - runtime-aligned:
+    - stayed at `6 / 10`
+- But the fix was not monotone:
+  - newly repaired:
+    - `prompt_6`
+    - `prompt_9`
+  - newly broken:
+    - `prompt_1`
+    - `prompt_7`
+    - and for some variants also `prompt_1`
+
+### Runtime cost
+
+- The selective refresh materially increased target-side work.
+- Example aggregate read-back on the prompt-set run:
+  - target-only:
+    - `64` target calls
+  - heuristic:
+    - `62` target calls
+  - gain-vs-stop:
+    - `69` target calls
+  - runtime-aligned:
+    - `65` target calls
+- This defeats one of the core goals of speculative decoding on this stack.
+
+### Decision
+
+- Reverted the selective-refresh code spike.
+- Rationale:
+  - it repairs some live-drift cases
+  - but introduces new regressions on other prompts
+  - and it materially worsens target-call and wall-clock economics
+- Current conclusion:
+  - the repository should not keep this workaround in mainline form
+  - the remaining live cache corruption bug likely needs a more precise root-cause
+    fix than “refresh when deferred token exists”

@@ -1481,3 +1481,50 @@
     - target-only reference divergence
     - live cached-state corruption
     - fresh cached-batched verify mismatch
+
+## 2026-03-23: selective refresh spike and rollback
+
+### Actions taken
+
+- Implemented a narrower live-drift repair spike in `src/specdec/decoder.py`:
+  - refresh target verification session from prefix only when:
+    - deterministic greedy cached-batched verify is active
+    - target session supports rewind
+    - `deferred_target_token_id is not None`
+- Verified that for a refresh to matter, the refreshed verification session must
+  also be allowed to replace the maintained live target session after verify.
+- Ran:
+  - targeted real-model spot checks on `prompt_3`, `prompt_6`, `prompt_9`,
+    `prompt_10`
+  - a real-model prompt-set compare with the same 10-prompt file
+
+### Key artifact
+
+- `outputs/analysis/proposal_policy_prompt_set_compare_20260323_selective_refresh/benchmark_proposal_policy_prompt_set_compare_20260323_100940_165894.json`
+
+### Outcome
+
+- The spike did repair some cases:
+  - `prompt_6`
+  - `prompt_9`
+- But it did not repair:
+  - `prompt_3`
+  - `prompt_10`
+- Worse, it introduced new exact-baseline regressions on:
+  - `prompt_1`
+  - `prompt_7`
+- It also pushed target work too high:
+  - aggregate speculative target calls rose to around target-only levels or above
+  - wall-clock remained clearly worse than target-only
+
+### Decision
+
+- Reverted the selective-refresh spike from code.
+- Kept only the documentation of the result.
+
+### Validation after rollback
+
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_decoder_greedy.py -q`
+  - `43 passed`
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m ruff check src/specdec tests`
+  - passed
