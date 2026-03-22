@@ -780,3 +780,65 @@
   - richer round state
   - streak-aware calibration contexts
   - or a more expressive expected-cost controller
+
+## Session: 2026-03-23 Controller Tradeoff And Guardrail Follow-Up
+
+### Actions taken
+- Added maintained compare configs for the current SmolLM2 controller follow-up:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_best_total_fv40_20260323.yaml`
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_greedy_marginal_fv40_20260323.yaml`
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_greedy_marginal_guardrail_1_0_fv40_20260323.yaml`
+- Ran a real-model shared-process compare across:
+  - `heuristic`
+  - `best_total_score`
+  - `greedy_marginal`
+  - `greedy_marginal + after_full_accept guardrail`
+- Probed real `after_full_accept` first-gap distribution on the maintained prompt.
+- Ran traced single-run readback for guardrail hit inspection.
+- Ran fresh micro-probes for:
+  - draft single-token append runtime
+  - target cached verify wrapper/module breakdown for length `1` and `2`
+- Ran a guardrail threshold sweep on:
+  - `0.25`
+  - `0.5`
+  - `1.0`
+  - `1.5`
+
+### Main artifacts
+- `outputs/analysis/controller_compare/controller_compare_20260323_014716_426207.json`
+- `outputs/analysis/controller_tradeoff_20260323/decode_runtime_probe_20260323_015826.json`
+- `outputs/analysis/controller_tradeoff_20260323/target_verify_forward_breakdown_probe_20260323_015831.json`
+- `outputs/analysis/controller_tradeoff_20260323/target_verify_forward_breakdown_probe_20260323_015836.json`
+- `outputs/analysis/controller_tradeoff_20260323/guardrail_threshold_sweep_20260323_020700_578871.json`
+- `.codex/research/controller_tradeoff_20260323.md`
+
+### Outcome
+- `heuristic gap 1.0` remained the fastest maintained speculative policy.
+- `best_total_score` and `greedy_marginal` were effectively tied on real wall-clock.
+- `greedy_marginal + guardrail(1.0)` improved over bare `greedy_marginal`:
+  - saved about `28.5 ms`
+  - reduced draft calls:
+    - `41 -> 37`
+  - increased target calls:
+    - `31 -> 35`
+- Fresh micro-probes showed why this direction helps:
+  - draft `append_token_from_fork`:
+    - about `32.94 ms`
+  - target verify wrapper, length `1`:
+    - about `25.74 ms`
+  - target verify wrapper, length `2`:
+    - about `40.99 ms`
+- The benchmark delta and the probe delta were directionally consistent:
+  - replacing one draft single-token append with one short target verify can be a win
+  - but not enough, in the current controller form, to beat heuristic overall
+- Guardrail sweep result:
+  - best of the tested guardrail thresholds was around `1.0`
+  - `0.5`, `1.0`, and `1.5` formed a near-plateau
+  - `0.25` was clearly too conservative and worse
+
+### Updated next-step framing
+- Do not keep blindly sweeping guardrail thresholds.
+- Higher-value next steps are:
+  - reduce target cached-batched verify runtime further
+  - or make the controller’s replacement decision more directly expected-cost aware
+  - while checking whether draft runtime reductions change the controller optimum
