@@ -517,3 +517,51 @@
 - Do not treat lower draft runtime as sufficient evidence to speculate more.
 - The next controller revision should model draft quality degradation more directly,
   not just draft append cost.
+
+## Session: 2026-03-22 Round-Controller Future-Step Prior Fix
+
+### Actions taken
+- Re-read the maintained round-controller implementation and the newest
+  calibration / benchmark artifacts.
+- Ran a real-model round-trace analysis on:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_20260322.yaml`
+- Confirmed from trace-level fields that the controller had collapsed to:
+  - proposal length `1` only
+  - effective `gamma = 1`
+- Identified the root cause in the acceptance calibration model:
+  - missing future-step calibration was falling back to the global `default`
+    prior instead of the most specific layer/state context prior
+- Patched the acceptance-model fallback and added a focused regression test.
+- Re-ran:
+  - `pytest tests/test_acceptance.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+  - `ruff check src/specdec tests`
+- Re-ran real-model:
+  - round-trace analysis
+  - round-controller benchmark
+  - heuristic benchmark for same-day directional comparison
+
+### Main artifacts
+- `outputs/analysis/round_trace_analysis_20260322_205520_976105.json`
+- `outputs/analysis/round_trace_analysis_20260322_210237_870481.json`
+- `outputs/benchmarks/benchmark_20260322_210250_398907.json`
+- `outputs/benchmarks/benchmark_20260322_210406_083963.json`
+
+### Outcome
+- The root cause of the invariant controller sweep is now understood and fixed.
+- The calibrated round-controller no longer collapses to a pure length-1 regime.
+- On the post-fix real-model run:
+  - proposal histogram moved to:
+    - `{"1": 8, "2": 18}`
+  - `target_model_calls` dropped to `27`
+  - `draft_model_calls` rose to `44`
+  - `acceptance_rate` rose to `88.64%`
+- The post-fix round-controller benchmark produced an exact-correct run with:
+  - speculative wall-clock beating target-only by about `1.086x`
+
+### Updated next-step framing
+- Add a shared-process controller-vs-heuristic compare so the relative ranking is
+  measured under the same cycle order and cache state.
+- Now that the controller is no longer stuck on one side of the boundary, revisit:
+  - `proposal_cost_model_future_token_value_ms`
+  - verify-cost inputs
+  - joint search with draft-shaping knobs

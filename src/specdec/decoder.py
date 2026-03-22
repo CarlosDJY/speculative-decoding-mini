@@ -124,6 +124,7 @@ class SpeculativeDecoder:
         prompt_token_ids: Sequence[int],
         *,
         collect_traces: bool = True,
+        collect_greedy_proposal_logit_gaps: bool = False,
     ) -> GenerationResult:
         prompt = list(prompt_token_ids)
         full_ids = list(prompt)
@@ -196,6 +197,7 @@ class SpeculativeDecoder:
                 remaining_generation_budget=remaining,
                 previous_round_state_label=previous_round_state_label,
                 collect_traces=collect_traces,
+                collect_greedy_proposal_logit_gaps=collect_greedy_proposal_logit_gaps,
                 metrics=metrics,
             )
             proposed_ids = [step.token_id for step in proposal_steps]
@@ -504,9 +506,19 @@ class SpeculativeDecoder:
             metrics=metrics.snapshot(stopped_by_eos=stopped_by_eos),
         )
 
-    def generate_from_text(self, prompt: str, *, collect_traces: bool = True) -> GenerationResult:
+    def generate_from_text(
+        self,
+        prompt: str,
+        *,
+        collect_traces: bool = True,
+        collect_greedy_proposal_logit_gaps: bool = False,
+    ) -> GenerationResult:
         prompt_ids = self.target_model.encode(prompt)
-        return self.generate(prompt_ids, collect_traces=collect_traces)
+        return self.generate(
+            prompt_ids,
+            collect_traces=collect_traces,
+            collect_greedy_proposal_logit_gaps=collect_greedy_proposal_logit_gaps,
+        )
 
     @profiled("decoder.propose")
     def _propose(
@@ -516,6 +528,7 @@ class SpeculativeDecoder:
         remaining_generation_budget: int,
         previous_round_state_label: str,
         collect_traces: bool,
+        collect_greedy_proposal_logit_gaps: bool,
         metrics: MetricsTracker,
     ) -> tuple[list[ProposalStep], list[torch.Tensor] | None, ModelSession, list[torch.Tensor]]:
         proposal_session = draft_session if draft_session.supports_rewind else draft_session.fork()
@@ -541,6 +554,7 @@ class SpeculativeDecoder:
                 if self._should_compute_greedy_proposal_logit_gap(
                     step_index=step_index,
                     is_last_proposal_token=is_last_proposal_token,
+                    collect_greedy_proposal_logit_gaps=collect_greedy_proposal_logit_gaps,
                 ):
                     token_id, proposal_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(
                         proposal_session.current_logits,
@@ -1063,12 +1077,14 @@ class SpeculativeDecoder:
         *,
         step_index: int,
         is_last_proposal_token: bool,
+        collect_greedy_proposal_logit_gaps: bool = False,
     ) -> bool:
         if not self._uses_deterministic_greedy_verify():
             return False
         if (
             self.decode_config.proposal_logit_gap_threshold is None
             and not self._uses_cost_model_proposal_controller()
+            and not collect_greedy_proposal_logit_gaps
         ):
             return False
         if is_last_proposal_token and not self._uses_round_level_cost_model_controller():

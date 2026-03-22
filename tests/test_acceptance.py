@@ -1,5 +1,6 @@
 from specdec.acceptance import (
     GapAcceptanceCalibrationBuilder,
+    GapAcceptanceCalibrationModel,
     build_acceptance_context_lookup_order,
     resolve_next_round_proposal_state_label,
 )
@@ -67,6 +68,88 @@ def test_gap_acceptance_calibration_model_falls_back_across_variant_and_state_co
         )
         > 0.75
     )
+
+
+def test_gap_acceptance_calibration_model_accepts_wrapper_payload() -> None:
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    builder.add_example(
+        gap=4.0,
+        accepted=True,
+        layer_variant_label="base",
+        previous_round_state_label="start",
+        step_index=1,
+    )
+
+    wrapped = {
+        "config": {"runtime": "transformers"},
+        "calibration": builder.build_payload(),
+    }
+    model = GapAcceptanceCalibrationModel.from_payload(wrapped)
+
+    assert (
+        model.estimate_accept_probability(
+            gap=4.0,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        > 0.5
+    )
+
+
+def test_gap_acceptance_calibration_model_uses_context_prior_when_step_is_missing() -> None:
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=2,
+        min_step_samples=2,
+    )
+    for _ in range(8):
+        builder.add_example(
+            gap=4.0,
+            accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="after_full_accept",
+            step_index=1,
+        )
+    for _ in range(24):
+        builder.add_example(
+            gap=0.1,
+            accepted=False,
+            layer_variant_label="layers_8",
+            previous_round_state_label="start",
+            step_index=1,
+        )
+
+    model = builder.build_model()
+    default_step_1 = model.prior_accept_probability(
+        layer_variant_label="layers_16",
+        previous_round_state_label="after_zero_accept",
+        step_index=1,
+    )
+    context_future_prior = model.prior_accept_probability(
+        layer_variant_label="base",
+        previous_round_state_label="after_full_accept",
+        step_index=2,
+    )
+    context_future_estimate = model.estimate_accept_probability(
+        gap=0.2,
+        layer_variant_label="base",
+        previous_round_state_label="after_full_accept",
+        step_index=2,
+    )
+
+    assert default_step_1 < 0.3
+    assert context_future_prior > 0.75
+    assert context_future_estimate > 0.75
+    assert context_future_prior > default_step_1 + 0.5
 
 
 def test_gap_acceptance_calibration_builder_reads_round_trace_states() -> None:

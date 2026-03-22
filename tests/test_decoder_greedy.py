@@ -224,6 +224,35 @@ def test_generate_without_trace_collection_preserves_tokens_and_metrics() -> Non
     assert without_traces.round_traces == []
 
 
+def test_generate_can_collect_greedy_proposal_logit_gaps_without_enabling_controller() -> None:
+    draft, target = _build_models()
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    speculative = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+    result = speculative.generate(
+        [],
+        collect_traces=True,
+        collect_greedy_proposal_logit_gaps=True,
+    )
+
+    assert any(
+        gap is not None
+        for trace in result.round_traces
+        for gap in trace.draft_token_logit_gaps
+    )
+
+
 def test_final_budget_round_skips_unneeded_last_draft_append() -> None:
     draft, target = _build_identical_models()
     decode_config = DecodeConfig(gamma=4, max_new_tokens=1)

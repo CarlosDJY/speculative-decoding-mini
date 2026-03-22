@@ -2546,3 +2546,77 @@
   - we have probably extracted most of the low-risk win available from simple
     logit-gap threshold tuning on `gamma = 2`
   - further improvement is unlikely to come from just pushing the threshold harder
+
+## 2026-03-22 Round-Controller Future-Step Prior Fix
+
+- We traced the previously invariant round-controller behavior down to the
+  acceptance-model fallback, not to benchmark noise alone.
+- Pre-fix real trace artifact:
+  - `outputs/analysis/round_trace_analysis_20260322_205520_976105.json`
+- Pre-fix real behavior on the maintained SmolLM2 round-controller config:
+  - every speculative round stopped at proposal length `1`
+  - `proposal_length_histogram = {"1": 35}`
+  - `target_model_calls = 36`
+  - `draft_model_calls = 35`
+- Direct trace-level diagnosis:
+  - the calibration artifact collected only `by_step["1"]` for the maintained
+    `gamma = 2` setup
+  - `GapAcceptanceCalibrationModel.prior_accept_probability(...)` was requiring
+    explicit step-level samples for the requested future step
+  - when step `2` was missing, it fell all the way back to the `default` prior
+    instead of using the current layer/state context overall prior
+- On the real calibration artifact:
+  - `default` prior for the future step was about `0.2141`
+  - this made the `1 -> 2` continue decision strongly negative on real rounds
+  - observed delta estimates were around `-22 ms` to `-25 ms`
+- Engineering fix landed:
+  - `src/specdec/acceptance.py`
+    - both `estimate_accept_probability(...)` and
+      `prior_accept_probability(...)` now fall back to the most specific
+      available context prior when the requested step is missing or too sparse
+      for direct step/bin use
+  - `tests/test_acceptance.py`
+    - added regression coverage for the missing-step context-prior fallback
+- Validation after the fix:
+  - `ruff check src/specdec tests`
+    - pass
+  - `pytest tests/test_acceptance.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+    - pass (`58 passed`)
+
+### Post-fix real-model read-back
+
+- New round-trace artifact:
+  - `outputs/analysis/round_trace_analysis_20260322_210237_870481.json`
+- New benchmark artifact:
+  - `outputs/benchmarks/benchmark_20260322_210250_398907.json`
+- Structural controller change after the fix:
+  - `proposal_length_histogram = {"1": 8, "2": 18}`
+  - accepted-count histogram became:
+    - `{"0": 2, "1": 9, "2": 15}`
+  - `target_model_calls` dropped to `27`
+  - `draft_model_calls` rose to `44`
+  - `acceptance_rate` improved to about `88.64%`
+- Benchmark read-back from the post-fix round-controller run:
+  - target-only:
+    - `~2.214 s`
+  - speculative round-controller:
+    - `~2.039 s`
+  - speedup vs target-only:
+    - `~1.086x`
+  - correctness:
+    - exact token/text match remained `true`
+
+### Comparison framing
+
+- This fix resolved the earlier dead-zone behavior:
+  - the controller no longer collapses to an effective `gamma = 1` path
+  - the future-token value term now actually interacts with a state-aware future
+    acceptance prior
+- A same-day heuristic benchmark was also rerun:
+  - `outputs/benchmarks/benchmark_20260322_210406_083963.json`
+- In that separate invocation, the heuristic path remained below target-only while
+  the post-fix calibrated controller beat target-only.
+- Remaining caveat:
+  - heuristic and controller were not compared inside one shared-process
+    three-way run in this round, so controller-vs-heuristic should still be
+    treated as directionally improved rather than fully settled.

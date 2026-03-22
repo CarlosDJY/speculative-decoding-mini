@@ -1,0 +1,37 @@
+runtime: transformers
+
+draft_model:
+  model_name: HuggingFaceTB/SmolLM2-135M
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: static
+  compile_enabled: true
+  compile_fullgraph: false
+  compile_dynamic: null
+  compile_backend: cudagraphs
+  compile_mode: null
+
+target_model:
+  model_name: HuggingFaceTB/SmolLM2-1.7B
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: dynamic
+
+decode:
+  gamma: 2
+  proposal_logit_gap_threshold: 1.0
+  proposal_logit_gap_start_step: 1
+  max_new_tokens: 64
+  stop_on_eos: true
+  target_verify_mode: cached_batched
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

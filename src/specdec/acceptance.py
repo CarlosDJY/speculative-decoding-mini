@@ -46,6 +46,8 @@ class GapAcceptanceCalibrationModel:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> GapAcceptanceCalibrationModel:
+        if "calibration" in payload and isinstance(payload["calibration"], dict):
+            payload = payload["calibration"]
         artifact_type = str(payload.get("artifact_type", ""))
         if artifact_type != ACCEPTANCE_ARTIFACT_TYPE:
             raise ValueError(
@@ -146,6 +148,7 @@ class GapAcceptanceCalibrationModel:
                 and int(step_payload["sample_count"]) >= self.min_step_samples
             ):
                 return step_prior
+            return step_prior
         return default_prior
 
     def prior_accept_probability(
@@ -167,6 +170,10 @@ class GapAcceptanceCalibrationModel:
             context = self.contexts.get(context_key)
             if context is None:
                 continue
+            context_prior = self._smoothed_rate(
+                context.overall,
+                prior_probability=default_prior,
+            )
             step_payload = context.by_step.get(str(int(step_index)))
             if (
                 step_payload is not None
@@ -177,6 +184,7 @@ class GapAcceptanceCalibrationModel:
                     step_index=step_index,
                     fallback_prior=default_prior,
                 )
+            return context_prior
         return default_prior
 
     def _resolve_step_prior(

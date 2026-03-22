@@ -1193,7 +1193,11 @@ def calibrate_transformers_acceptance_model_config(
                     _synchronize_cuda()
                 for _ in range(repeat_runs):
                     _synchronize_cuda()
-                    result = decoder.generate(prompt_ids, collect_traces=True)
+                    result = decoder.generate(
+                        prompt_ids,
+                        collect_traces=True,
+                        collect_greedy_proposal_logit_gaps=True,
+                    )
                     _synchronize_cuda()
                     variant_results.append(result)
                     builder.add_generation_result(
