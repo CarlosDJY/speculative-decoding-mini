@@ -25,6 +25,13 @@ LearnedRoundControllerPredictionMode = Literal[
 LearnedRoundControllerObjectiveType = Literal[
     "binary_continue",
     "total_length_utility",
+    "total_length_gain_vs_stop",
+    "total_length_runtime_aligned",
+]
+LearnedRoundControllerTotalLengthTargetMode = Literal[
+    "utility_proxy",
+    "gain_vs_stop",
+    "runtime_aligned",
 ]
 LEARNED_ROUND_CONTROLLER_MAX_ABS_GAP = 12.0
 
@@ -56,6 +63,7 @@ LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES = [
     "candidate_future_append_calls",
     "candidate_verify_cost_ms",
     "candidate_baseline_expected_emitted_tokens",
+    "candidate_baseline_expected_emitted_tokens_gain_vs_stop",
     "candidate_baseline_score_ms",
     "candidate_baseline_gain_vs_stop_ms",
     "last_gap",
@@ -73,10 +81,25 @@ LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES = [
     "observed_mean_marginal_accept_probability",
     "observed_min_marginal_accept_probability",
     "observed_quality_adjustment",
+    "observed_last_accept_logit_residual",
+    "observed_mean_accept_logit_residual",
+    "observed_min_accept_logit_residual",
+    "observed_accept_logit_residual_trend",
+    "observed_last_accept_probability_residual",
+    "observed_mean_accept_probability_residual",
+    "observed_min_accept_probability_residual",
+    "observed_accept_probability_residual_trend",
     "candidate_last_cumulative_accept_probability",
     "candidate_mean_cumulative_accept_probability",
     "candidate_last_marginal_accept_probability",
     "candidate_mean_marginal_accept_probability",
+    "candidate_first_future_marginal_accept_probability",
+    "candidate_min_future_marginal_accept_probability",
+    "candidate_mean_future_marginal_accept_probability",
+    "candidate_mean_future_cumulative_accept_probability",
+    "candidate_future_accept_drop_from_observed_last",
+    "candidate_verify_cost_delta_vs_stop_ms",
+    "candidate_verify_cost_per_expected_token_ms",
     "prev_state_is_start",
     "prev_state_is_after_full_accept",
     "prev_state_is_after_zero_accept",
@@ -112,10 +135,16 @@ class LearnedRoundControllerTotalLengthExample:
     previous_round_state_label: str
     prefix_logit_gaps: list[float]
     observed_cumulative_accept_probabilities: list[float]
+    observed_prior_cumulative_accept_probabilities: list[float]
     observed_marginal_accept_probabilities: list[float]
     quality_adjustment: float
     candidate_total_length: int
     candidate_realized_utility_ms: float
+    candidate_realized_gain_vs_stop_ms: float
+    candidate_realized_future_draft_runtime_ms: float
+    candidate_realized_verify_runtime_ms: float
+    candidate_realized_runtime_aligned_ms: float
+    candidate_realized_runtime_aligned_gain_vs_stop_ms: float
     candidate_baseline_score_ms: float
     candidate_baseline_gain_vs_stop_ms: float
     candidate_verify_cost_ms: float
@@ -257,7 +286,7 @@ class _GroupedSelectionMetrics:
     mean_policy_gain_ms: float
     mean_oracle_policy_gain_ms: float
     mean_regret_ms: float
-    mean_selected_utility_ms: float
+    mean_selected_value_ms: float
 
 
 def build_learned_round_controller_feature_dict(
@@ -306,13 +335,16 @@ def build_learned_round_controller_total_length_feature_dict(
     remaining_generation_budget: int,
     previous_round_state_label: str,
     observed_cumulative_accept_probabilities: list[float],
+    observed_prior_cumulative_accept_probabilities: list[float],
     quality_adjustment: float,
     candidate_total_length: int,
     candidate_cumulative_accept_probabilities: list[float],
     candidate_expected_emitted_tokens: float,
+    stop_candidate_expected_emitted_tokens: float,
     candidate_verify_cost_ms: float,
     candidate_baseline_score_ms: float,
     stop_candidate_baseline_score_ms: float,
+    stop_candidate_verify_cost_ms: float,
 ) -> dict[str, float]:
     if observed_count <= 0:
         raise ValueError("observed_count must be > 0")
@@ -320,6 +352,10 @@ def build_learned_round_controller_total_length_feature_dict(
         raise ValueError("Expected one observed proposal logit gap per observed step.")
     if len(observed_cumulative_accept_probabilities) != observed_count:
         raise ValueError("Expected one observed cumulative acceptance probability per step.")
+    if len(observed_prior_cumulative_accept_probabilities) != observed_count:
+        raise ValueError(
+            "Expected one observed prior cumulative acceptance probability per step."
+        )
     if candidate_total_length < observed_count:
         raise ValueError("candidate_total_length must be >= observed_count.")
     if len(candidate_cumulative_accept_probabilities) != candidate_total_length:
@@ -357,6 +393,24 @@ def build_learned_round_controller_total_length_feature_dict(
         _,
     ) = _summarize_probability_series(observed_marginal_accept_probabilities)
     (
+        observed_last_accept_logit_residual,
+        observed_mean_accept_logit_residual,
+        observed_min_accept_logit_residual,
+        observed_accept_logit_residual_trend,
+    ) = _summarize_logit_residual_series(
+        observed_cumulative_accept_probabilities,
+        observed_prior_cumulative_accept_probabilities,
+    )
+    (
+        observed_last_accept_probability_residual,
+        observed_mean_accept_probability_residual,
+        observed_min_accept_probability_residual,
+        observed_accept_probability_residual_trend,
+    ) = _summarize_probability_residual_series(
+        observed_cumulative_accept_probabilities,
+        observed_prior_cumulative_accept_probabilities,
+    )
+    (
         candidate_last_cumulative_accept_probability,
         candidate_mean_cumulative_accept_probability,
         _,
@@ -368,6 +422,47 @@ def build_learned_round_controller_total_length_feature_dict(
         _,
         _,
     ) = _summarize_probability_series(candidate_marginal_accept_probabilities)
+    future_marginal_accept_probabilities = candidate_marginal_accept_probabilities[
+        observed_count:
+    ]
+    candidate_first_future_marginal_accept_probability = (
+        float(future_marginal_accept_probabilities[0])
+        if future_marginal_accept_probabilities
+        else 1.0
+    )
+    candidate_min_future_marginal_accept_probability = (
+        float(min(future_marginal_accept_probabilities))
+        if future_marginal_accept_probabilities
+        else 1.0
+    )
+    candidate_mean_future_marginal_accept_probability = (
+        float(
+            sum(future_marginal_accept_probabilities)
+            / len(future_marginal_accept_probabilities)
+        )
+        if future_marginal_accept_probabilities
+        else 1.0
+    )
+    future_cumulative_accept_probabilities = candidate_cumulative_accept_probabilities[
+        observed_count:
+    ]
+    candidate_mean_future_cumulative_accept_probability = (
+        float(
+            sum(future_cumulative_accept_probabilities)
+            / len(future_cumulative_accept_probabilities)
+        )
+        if future_cumulative_accept_probabilities
+        else float(observed_last_cumulative_accept_probability)
+    )
+    candidate_future_accept_drop_from_observed_last = max(
+        0.0,
+        float(observed_last_cumulative_accept_probability)
+        - float(candidate_last_cumulative_accept_probability),
+    )
+    candidate_verify_cost_per_expected_token_ms = float(candidate_verify_cost_ms) / max(
+        float(candidate_expected_emitted_tokens),
+        1e-6,
+    )
 
     return {
         "observed_count": float(observed_count),
@@ -377,6 +472,9 @@ def build_learned_round_controller_total_length_feature_dict(
         "candidate_future_append_calls": float(candidate_total_length - observed_count),
         "candidate_verify_cost_ms": float(candidate_verify_cost_ms),
         "candidate_baseline_expected_emitted_tokens": float(candidate_expected_emitted_tokens),
+        "candidate_baseline_expected_emitted_tokens_gain_vs_stop": float(
+            candidate_expected_emitted_tokens - stop_candidate_expected_emitted_tokens
+        ),
         "candidate_baseline_score_ms": float(candidate_baseline_score_ms),
         "candidate_baseline_gain_vs_stop_ms": float(
             candidate_baseline_score_ms - stop_candidate_baseline_score_ms
@@ -410,6 +508,30 @@ def build_learned_round_controller_total_length_feature_dict(
             observed_min_marginal_accept_probability
         ),
         "observed_quality_adjustment": float(quality_adjustment),
+        "observed_last_accept_logit_residual": float(
+            observed_last_accept_logit_residual
+        ),
+        "observed_mean_accept_logit_residual": float(
+            observed_mean_accept_logit_residual
+        ),
+        "observed_min_accept_logit_residual": float(
+            observed_min_accept_logit_residual
+        ),
+        "observed_accept_logit_residual_trend": float(
+            observed_accept_logit_residual_trend
+        ),
+        "observed_last_accept_probability_residual": float(
+            observed_last_accept_probability_residual
+        ),
+        "observed_mean_accept_probability_residual": float(
+            observed_mean_accept_probability_residual
+        ),
+        "observed_min_accept_probability_residual": float(
+            observed_min_accept_probability_residual
+        ),
+        "observed_accept_probability_residual_trend": float(
+            observed_accept_probability_residual_trend
+        ),
         "candidate_last_cumulative_accept_probability": float(
             candidate_last_cumulative_accept_probability
         ),
@@ -421,6 +543,27 @@ def build_learned_round_controller_total_length_feature_dict(
         ),
         "candidate_mean_marginal_accept_probability": float(
             candidate_mean_marginal_accept_probability
+        ),
+        "candidate_first_future_marginal_accept_probability": float(
+            candidate_first_future_marginal_accept_probability
+        ),
+        "candidate_min_future_marginal_accept_probability": float(
+            candidate_min_future_marginal_accept_probability
+        ),
+        "candidate_mean_future_marginal_accept_probability": float(
+            candidate_mean_future_marginal_accept_probability
+        ),
+        "candidate_mean_future_cumulative_accept_probability": float(
+            candidate_mean_future_cumulative_accept_probability
+        ),
+        "candidate_future_accept_drop_from_observed_last": float(
+            candidate_future_accept_drop_from_observed_last
+        ),
+        "candidate_verify_cost_delta_vs_stop_ms": float(
+            candidate_verify_cost_ms - stop_candidate_verify_cost_ms
+        ),
+        "candidate_verify_cost_per_expected_token_ms": float(
+            candidate_verify_cost_per_expected_token_ms
         ),
         **state_features,
     }
@@ -464,12 +607,14 @@ def build_learned_round_controller_examples(
                     if gap is not None
                 ]
                 stop_candidate_utility_ms = _realized_one_step_utility_ms(
+                    observed_count=observed_count,
                     candidate_total_length=observed_count,
                     accepted_count_full=accepted_count_full,
                     remaining_generation_budget=remaining_generation_budget,
                     decode_config=decode_config,
                 )
                 continue_candidate_utility_ms = _realized_one_step_utility_ms(
+                    observed_count=observed_count,
                     candidate_total_length=observed_count + 1,
                     accepted_count_full=accepted_count_full,
                     remaining_generation_budget=remaining_generation_budget,
@@ -551,6 +696,14 @@ def build_learned_round_controller_total_length_examples(
                         previous_round_state_label=previous_round_state_label,
                     )
                 )
+                observed_prior_cumulative_accept_probabilities = (
+                    _estimate_prior_cumulative_accept_probabilities(
+                        observed_count=observed_count,
+                        acceptance_calibration_model=acceptance_calibration_model,
+                        draft_layer_variant_label=draft_layer_variant_label,
+                        previous_round_state_label=previous_round_state_label,
+                    )
+                )
                 quality_adjustment = _resolve_round_level_quality_adjustment(
                     observed_cumulative_accept_probabilities=(
                         observed_cumulative_accept_probabilities
@@ -578,9 +731,42 @@ def build_learned_round_controller_total_length_examples(
 
                 candidate_realized_utilities = {
                     info.total_length: _realized_round_candidate_utility_ms(
+                        observed_count=observed_count,
                         candidate_total_length=info.total_length,
                         accepted_count_full=accepted_count_full,
                         remaining_generation_budget=remaining_generation_budget,
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
+                candidate_realized_future_draft_runtimes_ms = {
+                    info.total_length: _resolve_realized_future_draft_runtime_ms(
+                        trace=trace,
+                        observed_count=observed_count,
+                        candidate_total_length=info.total_length,
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
+                candidate_realized_verify_runtimes_ms = {
+                    info.total_length: _resolve_realized_verify_runtime_ms(
+                        trace=trace,
+                        candidate_total_length=info.total_length,
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
+                candidate_realized_runtime_aligned_values = {
+                    info.total_length: _realized_round_candidate_runtime_aligned_ms(
+                        candidate_total_length=info.total_length,
+                        accepted_count_full=accepted_count_full,
+                        remaining_generation_budget=remaining_generation_budget,
+                        realized_future_draft_runtime_ms=(
+                            candidate_realized_future_draft_runtimes_ms[info.total_length]
+                        ),
+                        realized_verify_runtime_ms=(
+                            candidate_realized_verify_runtimes_ms[info.total_length]
+                        ),
                         decode_config=decode_config,
                     )
                     for info in candidate_infos
@@ -597,11 +783,27 @@ def build_learned_round_controller_total_length_examples(
                         observed_cumulative_accept_probabilities
                     )
                 )
+                stop_candidate_info = next(
+                    candidate_info
+                    for candidate_info in candidate_infos
+                    if candidate_info.total_length == observed_count
+                )
                 stop_candidate_baseline_score_ms = next(
                     candidate_info.baseline_score_ms
                     for candidate_info in candidate_infos
                     if candidate_info.total_length == observed_count
                 )
+                stop_candidate_expected_emitted_tokens = next(
+                    candidate_info.expected_emitted_tokens
+                    for candidate_info in candidate_infos
+                    if candidate_info.total_length == observed_count
+                )
+                stop_candidate_realized_utility_ms = candidate_realized_utilities[
+                    observed_count
+                ]
+                stop_candidate_runtime_aligned_ms = candidate_realized_runtime_aligned_values[
+                    observed_count
+                ]
                 decision_id = f"{result_index}:{trace.round_index}:{observed_count}"
                 for candidate_info in candidate_infos:
                     candidate_total_length = candidate_info.total_length
@@ -616,6 +818,9 @@ def build_learned_round_controller_total_length_examples(
                             observed_cumulative_accept_probabilities=(
                                 observed_cumulative_accept_probabilities
                             ),
+                            observed_prior_cumulative_accept_probabilities=(
+                                observed_prior_cumulative_accept_probabilities
+                            ),
                             observed_marginal_accept_probabilities=(
                                 observed_marginal_accept_probabilities
                             ),
@@ -623,6 +828,31 @@ def build_learned_round_controller_total_length_examples(
                             candidate_total_length=candidate_total_length,
                             candidate_realized_utility_ms=(
                                 candidate_realized_utilities[candidate_total_length]
+                            ),
+                            candidate_realized_gain_vs_stop_ms=(
+                                candidate_realized_utilities[candidate_total_length]
+                                - stop_candidate_realized_utility_ms
+                            ),
+                            candidate_realized_future_draft_runtime_ms=(
+                                candidate_realized_future_draft_runtimes_ms[
+                                    candidate_total_length
+                                ]
+                            ),
+                            candidate_realized_verify_runtime_ms=(
+                                candidate_realized_verify_runtimes_ms[
+                                    candidate_total_length
+                                ]
+                            ),
+                            candidate_realized_runtime_aligned_ms=(
+                                candidate_realized_runtime_aligned_values[
+                                    candidate_total_length
+                                ]
+                            ),
+                            candidate_realized_runtime_aligned_gain_vs_stop_ms=(
+                                candidate_realized_runtime_aligned_values[
+                                    candidate_total_length
+                                ]
+                                - stop_candidate_runtime_aligned_ms
                             ),
                             candidate_baseline_score_ms=candidate_info.baseline_score_ms,
                             candidate_baseline_gain_vs_stop_ms=(
@@ -648,6 +878,9 @@ def build_learned_round_controller_total_length_examples(
                                 observed_cumulative_accept_probabilities=(
                                     observed_cumulative_accept_probabilities
                                 ),
+                                observed_prior_cumulative_accept_probabilities=(
+                                    observed_prior_cumulative_accept_probabilities
+                                ),
                                 quality_adjustment=quality_adjustment,
                                 candidate_total_length=candidate_total_length,
                                 candidate_cumulative_accept_probabilities=(
@@ -656,12 +889,18 @@ def build_learned_round_controller_total_length_examples(
                                 candidate_expected_emitted_tokens=(
                                     candidate_info.expected_emitted_tokens
                                 ),
+                                stop_candidate_expected_emitted_tokens=(
+                                    stop_candidate_expected_emitted_tokens
+                                ),
                                 candidate_verify_cost_ms=candidate_info.verify_cost_ms,
                                 candidate_baseline_score_ms=(
                                     candidate_info.baseline_score_ms
                                 ),
                                 stop_candidate_baseline_score_ms=(
                                     stop_candidate_baseline_score_ms
+                                ),
+                                stop_candidate_verify_cost_ms=(
+                                    stop_candidate_info.verify_cost_ms
                                 ),
                             ),
                         )
@@ -938,6 +1177,7 @@ def fit_learned_round_controller_total_length(
     *,
     examples: list[LearnedRoundControllerTotalLengthExample],
     model_type: LearnedRoundControllerModelType,
+    target_mode: LearnedRoundControllerTotalLengthTargetMode = "gain_vs_stop",
     hidden_dim: int = 8,
     seed: int = 7,
     epochs: int = 200,
@@ -956,6 +1196,8 @@ def fit_learned_round_controller_total_length(
         raise ValueError("learning_rate must be > 0")
     if not (0.0 <= validation_fraction < 1.0):
         raise ValueError("validation_fraction must lie in [0.0, 1.0).")
+    if target_mode not in {"utility_proxy", "gain_vs_stop", "runtime_aligned"}:
+        raise ValueError(f"Unsupported total-length target mode: {target_mode}")
 
     feature_names = list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES)
     grouped_examples = _group_total_length_examples_by_decision(examples)
@@ -988,9 +1230,13 @@ def fit_learned_round_controller_total_length(
         [float(example.features[name]) for name in feature_names] for example in val_examples
     ]
     train_targets = [
-        float(example.candidate_realized_utility_ms) for example in train_examples
+        _resolve_total_length_target_value(example, target_mode=target_mode)
+        for example in train_examples
     ]
-    val_targets = [float(example.candidate_realized_utility_ms) for example in val_examples]
+    val_targets = [
+        _resolve_total_length_target_value(example, target_mode=target_mode)
+        for example in val_examples
+    ]
 
     feature_means, feature_stds = _compute_feature_normalization(train_rows)
     train_tensor = _standardize_feature_rows(train_rows, feature_means, feature_stds)
@@ -1068,14 +1314,25 @@ def fit_learned_round_controller_total_length(
     train_metrics = _evaluate_total_length_selection_metrics(
         examples=train_examples,
         predicted_utilities=train_predictions,
+        target_mode=target_mode,
     )
     validation_metrics = _evaluate_total_length_selection_metrics(
         examples=val_examples,
         predicted_utilities=validation_predictions,
+        target_mode=target_mode,
     )
 
     training_summary = {
-        "objective_type": "total_length_utility",
+        "objective_type": (
+            "total_length_utility"
+            if target_mode == "utility_proxy"
+            else (
+                "total_length_gain_vs_stop"
+                if target_mode == "gain_vs_stop"
+                else "total_length_runtime_aligned"
+            )
+        ),
+        "target_mode": target_mode,
         "example_count": len(examples),
         "decision_count": len(grouped_examples),
         "train_example_count": len(train_examples),
@@ -1124,11 +1381,11 @@ def fit_learned_round_controller_total_length(
             if validation_metrics.decision_count == 0
             else round(validation_metrics.mean_regret_ms, 6)
         ),
-        "train_selected_utility_ms": round(train_metrics.mean_selected_utility_ms, 6),
-        "validation_selected_utility_ms": (
+        "train_selected_target_ms": round(train_metrics.mean_selected_value_ms, 6),
+        "validation_selected_target_ms": (
             None
             if validation_metrics.decision_count == 0
-            else round(validation_metrics.mean_selected_utility_ms, 6)
+            else round(validation_metrics.mean_selected_value_ms, 6)
         ),
     }
     return LearnedRoundControllerArtifact(
@@ -1243,6 +1500,57 @@ def build_learned_round_controller_total_length_dataset_payload(
                 if examples
                 else None
             ),
+            "candidate_realized_gain_vs_stop_ms_mean": (
+                round(
+                    sum(example.candidate_realized_gain_vs_stop_ms for example in examples)
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_future_draft_runtime_ms_mean": (
+                round(
+                    sum(
+                        example.candidate_realized_future_draft_runtime_ms
+                        for example in examples
+                    )
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_verify_runtime_ms_mean": (
+                round(
+                    sum(example.candidate_realized_verify_runtime_ms for example in examples)
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_runtime_aligned_ms_mean": (
+                round(
+                    sum(example.candidate_realized_runtime_aligned_ms for example in examples)
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_runtime_aligned_gain_vs_stop_ms_mean": (
+                round(
+                    sum(
+                        example.candidate_realized_runtime_aligned_gain_vs_stop_ms
+                        for example in examples
+                    )
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
             "candidate_baseline_score_ms_mean": (
                 round(
                     sum(example.candidate_baseline_score_ms for example in examples)
@@ -1264,6 +1572,9 @@ def build_learned_round_controller_total_length_dataset_payload(
                 "observed_cumulative_accept_probabilities": (
                     example.observed_cumulative_accept_probabilities
                 ),
+                "observed_prior_cumulative_accept_probabilities": (
+                    example.observed_prior_cumulative_accept_probabilities
+                ),
                 "observed_marginal_accept_probabilities": (
                     example.observed_marginal_accept_probabilities
                 ),
@@ -1271,6 +1582,26 @@ def build_learned_round_controller_total_length_dataset_payload(
                 "candidate_total_length": example.candidate_total_length,
                 "candidate_realized_utility_ms": round(
                     example.candidate_realized_utility_ms,
+                    6,
+                ),
+                "candidate_realized_gain_vs_stop_ms": round(
+                    example.candidate_realized_gain_vs_stop_ms,
+                    6,
+                ),
+                "candidate_realized_future_draft_runtime_ms": round(
+                    example.candidate_realized_future_draft_runtime_ms,
+                    6,
+                ),
+                "candidate_realized_verify_runtime_ms": round(
+                    example.candidate_realized_verify_runtime_ms,
+                    6,
+                ),
+                "candidate_realized_runtime_aligned_ms": round(
+                    example.candidate_realized_runtime_aligned_ms,
+                    6,
+                ),
+                "candidate_realized_runtime_aligned_gain_vs_stop_ms": round(
+                    example.candidate_realized_runtime_aligned_gain_vs_stop_ms,
                     6,
                 ),
                 "candidate_baseline_score_ms": round(
@@ -1311,10 +1642,25 @@ def _group_total_length_examples_by_decision(
     return grouped
 
 
+def _resolve_total_length_target_value(
+    example: LearnedRoundControllerTotalLengthExample,
+    *,
+    target_mode: LearnedRoundControllerTotalLengthTargetMode,
+) -> float:
+    if target_mode == "utility_proxy":
+        return float(example.candidate_realized_utility_ms)
+    if target_mode == "gain_vs_stop":
+        return float(example.candidate_realized_gain_vs_stop_ms)
+    if target_mode == "runtime_aligned":
+        return float(example.candidate_realized_runtime_aligned_gain_vs_stop_ms)
+    raise ValueError(f"Unsupported total-length target mode: {target_mode}")
+
+
 def _evaluate_total_length_selection_metrics(
     *,
     examples: list[LearnedRoundControllerTotalLengthExample],
     predicted_utilities: list[float],
+    target_mode: LearnedRoundControllerTotalLengthTargetMode,
 ) -> _GroupedSelectionMetrics:
     if not examples:
         return _GroupedSelectionMetrics(
@@ -1323,7 +1669,7 @@ def _evaluate_total_length_selection_metrics(
             mean_policy_gain_ms=0.0,
             mean_oracle_policy_gain_ms=0.0,
             mean_regret_ms=0.0,
-            mean_selected_utility_ms=0.0,
+            mean_selected_value_ms=0.0,
         )
 
     grouped_predictions: dict[str, list[tuple[LearnedRoundControllerTotalLengthExample, float]]] = (
@@ -1350,7 +1696,10 @@ def _evaluate_total_length_selection_metrics(
         oracle_example, _ = max(
             group,
             key=lambda item: (
-                item[0].candidate_realized_utility_ms,
+                _resolve_total_length_target_value(
+                    item[0],
+                    target_mode=target_mode,
+                ),
                 -item[0].candidate_total_length,
             ),
         )
@@ -1361,13 +1710,22 @@ def _evaluate_total_length_selection_metrics(
         )
         if selected_example.candidate_total_length == oracle_example.candidate_total_length:
             correct_count += 1
-        selected_utility_ms = float(selected_example.candidate_realized_utility_ms)
-        oracle_utility_ms = float(oracle_example.candidate_realized_utility_ms)
-        stop_utility_ms = float(stop_example.candidate_realized_utility_ms)
-        selected_utilities_ms.append(selected_utility_ms)
-        policy_gains_ms.append(selected_utility_ms - stop_utility_ms)
-        oracle_policy_gains_ms.append(oracle_utility_ms - stop_utility_ms)
-        regrets_ms.append(oracle_utility_ms - selected_utility_ms)
+        selected_value_ms = _resolve_total_length_target_value(
+            selected_example,
+            target_mode=target_mode,
+        )
+        oracle_value_ms = _resolve_total_length_target_value(
+            oracle_example,
+            target_mode=target_mode,
+        )
+        stop_value_ms = _resolve_total_length_target_value(
+            stop_example,
+            target_mode=target_mode,
+        )
+        selected_utilities_ms.append(selected_value_ms)
+        policy_gains_ms.append(selected_value_ms - stop_value_ms)
+        oracle_policy_gains_ms.append(oracle_value_ms - stop_value_ms)
+        regrets_ms.append(oracle_value_ms - selected_value_ms)
 
     decision_count = len(grouped_predictions)
     return _GroupedSelectionMetrics(
@@ -1379,7 +1737,7 @@ def _evaluate_total_length_selection_metrics(
             default=0.0,
         ),
         mean_regret_ms=_mean_or_default(regrets_ms, default=0.0),
-        mean_selected_utility_ms=_mean_or_default(selected_utilities_ms, default=0.0),
+        mean_selected_value_ms=_mean_or_default(selected_utilities_ms, default=0.0),
     )
 
 
@@ -1444,6 +1802,31 @@ def _estimate_observed_cumulative_accept_probabilities(
             )
         )
     return observed_probabilities
+
+
+def _estimate_prior_cumulative_accept_probabilities(
+    *,
+    observed_count: int,
+    acceptance_calibration_model: GapAcceptanceCalibrationModel,
+    draft_layer_variant_label: str,
+    previous_round_state_label: str,
+) -> list[float]:
+    prior_probabilities: list[float] = []
+    for step_index in range(1, observed_count + 1):
+        prior_accept_probability = acceptance_calibration_model.prior_accept_probability(
+            layer_variant_label=draft_layer_variant_label,
+            previous_round_state_label=previous_round_state_label,
+            step_index=step_index,
+        )
+        prior_probabilities.append(
+            _clamp_cumulative_accept_probability(
+                probability=prior_accept_probability,
+                previous_cumulative_accept_probability=(
+                    prior_probabilities[-1] if prior_probabilities else None
+                ),
+            )
+        )
+    return prior_probabilities
 
 
 def _resolve_round_level_quality_adjustment(
@@ -1686,14 +2069,70 @@ def _summarize_probability_series(
     )
 
 
+def _summarize_logit_residual_series(
+    observed_probabilities: Sequence[float],
+    prior_probabilities: Sequence[float],
+) -> tuple[float, float, float, float]:
+    if len(observed_probabilities) != len(prior_probabilities):
+        raise ValueError(
+            "Expected observed and prior probability series to have the same length."
+        )
+    if not observed_probabilities:
+        return 0.0, 0.0, 0.0, 0.0
+    residuals = [
+        _probability_to_logit(observed_probability)
+        - _probability_to_logit(prior_probability)
+        for observed_probability, prior_probability in zip(
+            observed_probabilities,
+            prior_probabilities,
+            strict=False,
+        )
+    ]
+    return (
+        float(residuals[-1]),
+        float(sum(residuals) / len(residuals)),
+        float(min(residuals)),
+        float(residuals[-1] - residuals[0]),
+    )
+
+
+def _summarize_probability_residual_series(
+    observed_probabilities: Sequence[float],
+    prior_probabilities: Sequence[float],
+) -> tuple[float, float, float, float]:
+    if len(observed_probabilities) != len(prior_probabilities):
+        raise ValueError(
+            "Expected observed and prior probability series to have the same length."
+        )
+    if not observed_probabilities:
+        return 0.0, 0.0, 0.0, 0.0
+    residuals = [
+        min(1.0, max(0.0, float(observed_probability)))
+        - min(1.0, max(0.0, float(prior_probability)))
+        for observed_probability, prior_probability in zip(
+            observed_probabilities,
+            prior_probabilities,
+            strict=False,
+        )
+    ]
+    return (
+        float(residuals[-1]),
+        float(sum(residuals) / len(residuals)),
+        float(min(residuals)),
+        float(residuals[-1] - residuals[0]),
+    )
+
+
 def _realized_round_candidate_utility_ms(
     *,
+    observed_count: int,
     candidate_total_length: int,
     accepted_count_full: int,
     remaining_generation_budget: int,
     decode_config: DecodeConfig,
 ) -> float:
     return _realized_one_step_utility_ms(
+        observed_count=observed_count,
         candidate_total_length=candidate_total_length,
         accepted_count_full=accepted_count_full,
         remaining_generation_budget=remaining_generation_budget,
@@ -1701,8 +2140,33 @@ def _realized_round_candidate_utility_ms(
     )
 
 
+def _realized_round_candidate_runtime_aligned_ms(
+    *,
+    candidate_total_length: int,
+    accepted_count_full: int,
+    remaining_generation_budget: int,
+    realized_future_draft_runtime_ms: float,
+    realized_verify_runtime_ms: float,
+    decode_config: DecodeConfig,
+) -> float:
+    future_token_value_ms = decode_config.proposal_cost_model_future_token_value_ms
+    if future_token_value_ms is None:
+        raise RuntimeError(
+            "Learned round controller example building requires token-value inputs."
+        )
+    emitted_tokens = _realized_emitted_tokens_for_candidate(
+        candidate_total_length=candidate_total_length,
+        accepted_count_full=accepted_count_full,
+        remaining_generation_budget=remaining_generation_budget,
+    )
+    return (emitted_tokens * float(future_token_value_ms)) - (
+        float(realized_future_draft_runtime_ms) + float(realized_verify_runtime_ms)
+    )
+
+
 def _realized_one_step_utility_ms(
     *,
+    observed_count: int,
     candidate_total_length: int,
     accepted_count_full: int,
     remaining_generation_budget: int,
@@ -1710,6 +2174,10 @@ def _realized_one_step_utility_ms(
 ) -> float:
     if candidate_total_length <= 0:
         raise ValueError("candidate_total_length must be > 0")
+    if observed_count <= 0:
+        raise ValueError("observed_count must be > 0")
+    if candidate_total_length < observed_count:
+        raise ValueError("candidate_total_length must be >= observed_count")
     future_token_value_ms = decode_config.proposal_cost_model_future_token_value_ms
     draft_append_ms = decode_config.proposal_cost_model_draft_append_ms
     if future_token_value_ms is None or draft_append_ms is None:
@@ -1725,9 +2193,56 @@ def _realized_one_step_utility_ms(
         candidate_total_length=candidate_total_length,
         decode_config=decode_config,
     )
-    future_draft_append_calls = max(0, candidate_total_length - 1)
+    future_draft_append_calls = max(0, candidate_total_length - observed_count)
     return (emitted_tokens * float(future_token_value_ms)) - (
         verify_cost_ms + future_draft_append_calls * float(draft_append_ms)
+    )
+
+
+def _resolve_realized_future_draft_runtime_ms(
+    *,
+    trace: RoundTrace,
+    observed_count: int,
+    candidate_total_length: int,
+    decode_config: DecodeConfig,
+) -> float:
+    if candidate_total_length < observed_count:
+        raise ValueError("candidate_total_length must be >= observed_count")
+    configured_append_ms = decode_config.proposal_cost_model_draft_append_ms
+    continuation_runtimes_ms = trace.draft_token_continuation_runtimes_ms
+    total_runtime_ms = 0.0
+    for step_index in range(observed_count, candidate_total_length):
+        runtime_index = step_index - 1
+        measured_runtime_ms = (
+            continuation_runtimes_ms[runtime_index]
+            if runtime_index < len(continuation_runtimes_ms)
+            else None
+        )
+        if measured_runtime_ms is None:
+            if configured_append_ms is None:
+                raise RuntimeError(
+                    "Runtime-aligned total-length targets require draft append runtime inputs."
+                )
+            total_runtime_ms += float(configured_append_ms)
+        else:
+            total_runtime_ms += float(measured_runtime_ms)
+    return total_runtime_ms
+
+
+def _resolve_realized_verify_runtime_ms(
+    *,
+    trace: RoundTrace,
+    candidate_total_length: int,
+    decode_config: DecodeConfig,
+) -> float:
+    if (
+        candidate_total_length == len(trace.draft_token_ids)
+        and trace.target_verify_runtime_ms is not None
+    ):
+        return float(trace.target_verify_runtime_ms)
+    return _resolve_verify_cost_ms_for_candidate(
+        candidate_total_length=candidate_total_length,
+        decode_config=decode_config,
     )
 
 

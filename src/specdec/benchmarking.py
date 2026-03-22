@@ -24,6 +24,7 @@ from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
 from .learned_controller import (
     LearnedRoundControllerModelType,
+    LearnedRoundControllerTotalLengthTargetMode,
     build_learned_round_controller_dataset_payload,
     build_learned_round_controller_examples,
     build_learned_round_controller_total_length_dataset_payload,
@@ -1787,6 +1788,7 @@ def fit_transformers_learned_round_controller_config(
     warmup_runs: int = 1,
     repeat_runs: int = 1,
     model_type: LearnedRoundControllerModelType = "linear",
+    total_length_target_mode: LearnedRoundControllerTotalLengthTargetMode = "gain_vs_stop",
     hidden_dim: int = 8,
     epochs: int = 200,
     learning_rate: float = 0.05,
@@ -1814,6 +1816,10 @@ def fit_transformers_learned_round_controller_config(
         proposal_logit_gap_threshold=None,
         proposal_logit_gap_start_step=1,
         proposal_cost_model_controller=False,
+    )
+    collect_controller_training_timings = (
+        round_selection_mode == "learned_total_length"
+        and total_length_target_mode == "runtime_aligned"
     )
 
     started = time.perf_counter()
@@ -1846,6 +1852,7 @@ def fit_transformers_learned_round_controller_config(
                     prompt_ids,
                     collect_traces=True,
                     collect_greedy_proposal_logit_gaps=True,
+                    collect_controller_training_timings=collect_controller_training_timings,
                 )
                 _synchronize_cuda()
                 prompt_results.append(result)
@@ -1892,6 +1899,7 @@ def fit_transformers_learned_round_controller_config(
         artifact = fit_learned_round_controller_total_length(
             examples=examples,
             model_type=model_type,
+            target_mode=total_length_target_mode,
             hidden_dim=hidden_dim,
             seed=config.seed,
             epochs=epochs,
@@ -1950,6 +1958,12 @@ def fit_transformers_learned_round_controller_config(
             "warmup_runs": warmup_runs,
             "repeat_runs": repeat_runs,
             "model_type": model_type,
+            "total_length_target_mode": (
+                total_length_target_mode
+                if round_selection_mode == "learned_total_length"
+                else None
+            ),
+            "collect_controller_training_timings": collect_controller_training_timings,
             "hidden_dim": hidden_dim if model_type == "mlp" else None,
             "epochs": epochs,
             "learning_rate": learning_rate,
@@ -1986,6 +2000,14 @@ def fit_transformers_learned_round_controller_config(
             ),
             "speculative_round_count_total": sum(
                 sum(trace.round_mode == "speculative" for trace in result.round_traces)
+                for result in collected_results
+            ),
+            "timed_target_verify_round_count": sum(
+                sum(
+                    1
+                    for trace in result.round_traces
+                    if trace.target_verify_runtime_ms is not None
+                )
                 for result in collected_results
             ),
         },

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,6 +168,7 @@ class SpeculativeDecoder:
         *,
         collect_traces: bool = True,
         collect_greedy_proposal_logit_gaps: bool = False,
+        collect_controller_training_timings: bool = False,
     ) -> GenerationResult:
         prompt = list(prompt_token_ids)
         full_ids = list(prompt)
@@ -240,6 +242,7 @@ class SpeculativeDecoder:
                 previous_round_state_label=previous_round_state_label,
                 collect_traces=collect_traces,
                 collect_greedy_proposal_logit_gaps=collect_greedy_proposal_logit_gaps,
+                collect_controller_training_timings=collect_controller_training_timings,
                 metrics=metrics,
             )
             proposed_ids = [step.token_id for step in proposal_steps]
@@ -257,19 +260,42 @@ class SpeculativeDecoder:
             target_distributions: list[torch.Tensor] | None = None
             target_verification_session = target_session
             target_verification_leading_token_ids: list[int] = []
+            target_verify_runtime_ms: float | None = None
             if self.decode_config.target_verify_mode == "cached_batched":
-                (
-                    target_round_logits,
-                    round_prefix_length,
-                    deferred_target_token_id,
-                    target_verification_session,
-                    target_verification_leading_token_ids,
-                ) = self._prepare_target_cached_batched_round(
-                    target_session=target_session,
-                    proposed_ids=proposed_ids,
-                    deferred_target_token_id=deferred_target_token_id,
-                    metrics=metrics,
-                )
+                if collect_controller_training_timings and trace is not None:
+                    (
+                        (
+                            target_round_logits,
+                            round_prefix_length,
+                            deferred_target_token_id,
+                            target_verification_session,
+                            target_verification_leading_token_ids,
+                        ),
+                        target_verify_runtime_ms,
+                    ) = self._measure_runtime_ms(
+                        lambda target_session=target_session, proposed_ids=proposed_ids,
+                        deferred_target_token_id=deferred_target_token_id, metrics=metrics: (
+                            self._prepare_target_cached_batched_round(
+                                target_session=target_session,
+                                proposed_ids=proposed_ids,
+                                deferred_target_token_id=deferred_target_token_id,
+                                metrics=metrics,
+                            )
+                        )
+                    )
+                else:
+                    (
+                        target_round_logits,
+                        round_prefix_length,
+                        deferred_target_token_id,
+                        target_verification_session,
+                        target_verification_leading_token_ids,
+                    ) = self._prepare_target_cached_batched_round(
+                        target_session=target_session,
+                        proposed_ids=proposed_ids,
+                        deferred_target_token_id=deferred_target_token_id,
+                        metrics=metrics,
+                    )
                 if self._uses_deterministic_greedy_verify():
                     target_round_greedy_token_ids = [
                         self._greedy_token_id_from_logits(logits)
@@ -282,6 +308,12 @@ class SpeculativeDecoder:
                     ]
             else:
                 round_prefix_length = target_session.prefix_length
+            if trace is not None:
+                trace.target_verify_runtime_ms = (
+                    None
+                    if target_verify_runtime_ms is None
+                    else round(target_verify_runtime_ms, 6)
+                )
 
             all_accepted = True
             accepted_count = 0
@@ -554,12 +586,14 @@ class SpeculativeDecoder:
         *,
         collect_traces: bool = True,
         collect_greedy_proposal_logit_gaps: bool = False,
+        collect_controller_training_timings: bool = False,
     ) -> GenerationResult:
         prompt_ids = self.target_model.encode(prompt)
         return self.generate(
             prompt_ids,
             collect_traces=collect_traces,
             collect_greedy_proposal_logit_gaps=collect_greedy_proposal_logit_gaps,
+            collect_controller_training_timings=collect_controller_training_timings,
         )
 
     @profiled("decoder.propose")
@@ -571,6 +605,7 @@ class SpeculativeDecoder:
         previous_round_state_label: str,
         collect_traces: bool,
         collect_greedy_proposal_logit_gaps: bool,
+        collect_controller_training_timings: bool,
         metrics: MetricsTracker,
     ) -> tuple[list[ProposalStep], list[torch.Tensor] | None, ModelSession, list[torch.Tensor]]:
         proposal_session = draft_session if draft_session.supports_rewind else draft_session.fork()
@@ -597,6 +632,7 @@ class SpeculativeDecoder:
             cost_model_guardrail_reason: str | None = None
             cost_model_round_selection_mode: str | None = None
             cost_model_marginal_future_accept_probability: float | None = None
+            continuation_runtime_ms: float | None = None
             if self._uses_deterministic_greedy_verify():
                 if self._should_compute_greedy_proposal_logit_gap(
                     step_index=step_index,
@@ -677,11 +713,44 @@ class SpeculativeDecoder:
                     cumulative_survival_probability=cumulative_survival_probability,
                 )
             metrics.record_drafted_tokens(1)
+            if distributions is not None:
+                distributions.append(distribution)
+            should_stop = (
+                self._is_eos(token_id)
+                or is_last_proposal_token
+                or continued_by_cost_model is False
+                or self._should_stop_greedy_proposal_early(
+                    proposal_logit_gap=proposal_logit_gap
+                )
+            )
+            if not should_stop:
+                if (
+                    estimated_accept_probability is not None
+                    and self._uses_step_level_cost_model_controller()
+                ):
+                    cumulative_survival_probability *= estimated_accept_probability
+                if collect_controller_training_timings and collect_traces:
+                    (
+                        logits_after_append,
+                        continuation_runtime_ms,
+                    ) = self._measure_runtime_ms(
+                        lambda proposal_session=proposal_session, token_id=token_id: (
+                            proposal_session.append_token(token_id)
+                        ),
+                        breakdown_scope_name="draft.proposal_append_token",
+                    )
+                    continuation_runtime_ms = round(continuation_runtime_ms, 6)
+                else:
+                    with forward_breakdown_scope("draft.proposal_append_token"):
+                        logits_after_append = proposal_session.append_token(token_id)
+                metrics.record_draft_call()
+                logits_history.append(logits_after_append)
             steps.append(
                 ProposalStep(
                     token_id=token_id,
                     token_probability=token_probability,
                     proposal_logit_gap=proposal_logit_gap,
+                    continuation_runtime_ms=continuation_runtime_ms,
                     estimated_accept_probability=estimated_accept_probability,
                     expected_continue_value_ms=expected_continue_value_ms,
                     continued_by_cost_model=continued_by_cost_model,
@@ -698,24 +767,8 @@ class SpeculativeDecoder:
                     ),
                 )
             )
-            if distributions is not None:
-                distributions.append(distribution)
-            if (
-                self._is_eos(token_id)
-                or is_last_proposal_token
-                or continued_by_cost_model is False
-                or self._should_stop_greedy_proposal_early(proposal_logit_gap=proposal_logit_gap)
-            ):
+            if should_stop:
                 break
-            if (
-                estimated_accept_probability is not None
-                and self._uses_step_level_cost_model_controller()
-            ):
-                cumulative_survival_probability *= estimated_accept_probability
-            with forward_breakdown_scope("draft.proposal_append_token"):
-                logits_after_append = proposal_session.append_token(token_id)
-            metrics.record_draft_call()
-            logits_history.append(logits_after_append)
         return steps, distributions, proposal_session, logits_history
 
     @profiled("decoder.advance_draft_after_rejection")
@@ -821,6 +874,9 @@ class SpeculativeDecoder:
             draft_token_ids=[step.token_id for step in proposal_steps],
             draft_token_probabilities=[step.token_probability for step in proposal_steps],
             draft_token_logit_gaps=[step.proposal_logit_gap for step in proposal_steps],
+            draft_token_continuation_runtimes_ms=[
+                step.continuation_runtime_ms for step in proposal_steps
+            ],
             draft_token_estimated_accept_probabilities=[
                 step.estimated_accept_probability for step in proposal_steps
             ],
@@ -862,6 +918,25 @@ class SpeculativeDecoder:
             gating_reason=gating_reason,
             proposal_round_state=proposal_round_state,
         )
+
+    def _measure_runtime_ms(
+        self,
+        operation,
+        *,
+        breakdown_scope_name: str | None = None,
+    ):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        started = time.perf_counter()
+        if breakdown_scope_name is None:
+            result = operation()
+        else:
+            with forward_breakdown_scope(breakdown_scope_name):
+                result = operation()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return result, float(elapsed_ms)
 
     def _is_eos(self, token_id: int) -> bool:
         if not self.decode_config.stop_on_eos:
@@ -1108,6 +1183,36 @@ class SpeculativeDecoder:
             return 0.0
         return quality_weight * (weighted_residual_total / total_weight)
 
+    def _estimate_round_controller_prior_cumulative_accept_probabilities(
+        self,
+        *,
+        observed_count: int,
+        previous_round_state_label: str,
+    ) -> list[float]:
+        if observed_count <= 0:
+            return []
+        if self._acceptance_calibration_model is None:
+            raise RuntimeError(
+                "Round-level cost-model controller requires a loaded acceptance calibration."
+            )
+
+        prior_probabilities: list[float] = []
+        for step_index in range(1, observed_count + 1):
+            prior_accept_probability = self._acceptance_calibration_model.prior_accept_probability(
+                layer_variant_label=self._draft_layer_variant_label,
+                previous_round_state_label=previous_round_state_label,
+                step_index=step_index,
+            )
+            prior_probabilities.append(
+                self._clamp_cumulative_accept_probability(
+                    probability=prior_accept_probability,
+                    previous_cumulative_accept_probability=(
+                        prior_probabilities[-1] if prior_probabilities else None
+                    ),
+                )
+            )
+        return prior_probabilities
+
     def _score_round_level_candidate(
         self,
         *,
@@ -1333,6 +1438,12 @@ class SpeculativeDecoder:
             )
 
         observed_count = len(observed_cumulative_accept_probabilities)
+        observed_prior_cumulative_accept_probabilities = (
+            self._estimate_round_controller_prior_cumulative_accept_probabilities(
+                observed_count=observed_count,
+                previous_round_state_label=previous_round_state_label,
+            )
+        )
         candidate_infos, _ = build_learned_round_controller_total_length_candidate_infos(
             observed_proposal_logit_gaps=observed_proposal_logit_gaps,
             observed_cumulative_accept_probabilities=observed_cumulative_accept_probabilities,
@@ -1354,6 +1465,16 @@ class SpeculativeDecoder:
             for candidate_info in candidate_infos
             if candidate_info.total_length == observed_count
         )
+        stop_candidate_verify_cost_ms = next(
+            candidate_info.verify_cost_ms
+            for candidate_info in candidate_infos
+            if candidate_info.total_length == observed_count
+        )
+        stop_candidate_expected_emitted_tokens = next(
+            candidate_info.expected_emitted_tokens
+            for candidate_info in candidate_infos
+            if candidate_info.total_length == observed_count
+        )
         acceptance_context_key = self._resolve_acceptance_context_key(
             previous_round_state_label=previous_round_state_label,
         )
@@ -1369,15 +1490,22 @@ class SpeculativeDecoder:
                 observed_cumulative_accept_probabilities=list(
                     observed_cumulative_accept_probabilities
                 ),
+                observed_prior_cumulative_accept_probabilities=list(
+                    observed_prior_cumulative_accept_probabilities
+                ),
                 quality_adjustment=quality_adjustment,
                 candidate_total_length=candidate_info.total_length,
                 candidate_cumulative_accept_probabilities=(
                     candidate_info.cumulative_accept_probabilities
                 ),
                 candidate_expected_emitted_tokens=candidate_info.expected_emitted_tokens,
+                stop_candidate_expected_emitted_tokens=(
+                    stop_candidate_expected_emitted_tokens
+                ),
                 candidate_verify_cost_ms=candidate_info.verify_cost_ms,
                 candidate_baseline_score_ms=candidate_info.baseline_score_ms,
                 stop_candidate_baseline_score_ms=stop_candidate_baseline_score_ms,
+                stop_candidate_verify_cost_ms=stop_candidate_verify_cost_ms,
             )
             predicted_utility_ms = artifact.predict_candidate_utility_ms(feature_dict)
             scored_candidates.append((candidate_info.total_length, predicted_utility_ms))

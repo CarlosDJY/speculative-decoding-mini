@@ -1070,6 +1070,15 @@ def fit_learned_round_controller_config(
         str,
         typer.Option(help="Offline learned-controller model type: linear or mlp."),
     ] = "linear",
+    total_length_target_mode: Annotated[
+        str,
+        typer.Option(
+            help=(
+                "Target mode used only for learned_total_length fitting: "
+                "utility_proxy, gain_vs_stop, or runtime_aligned."
+            )
+        ),
+    ] = "gain_vs_stop",
     hidden_dim: Annotated[
         int,
         typer.Option(help="Hidden width used only for the mlp controller."),
@@ -1107,6 +1116,7 @@ def fit_learned_round_controller_config(
         warmup_runs=warmup_runs,
         repeat_runs=repeat_runs,
         model_type=model_type,  # type: ignore[arg-type]
+        total_length_target_mode=total_length_target_mode,  # type: ignore[arg-type]
         hidden_dim=hidden_dim,
         epochs=epochs,
         learning_rate=learning_rate,
@@ -1120,6 +1130,11 @@ def fit_learned_round_controller_config(
     training_summary = payload["training_summary"]
     summary.add_row("Model Type", str(payload["config"]["model_type"]))
     summary.add_row("Objective", str(training_summary.get("objective_type", "unknown")))
+    if payload["config"].get("total_length_target_mode") is not None:
+        summary.add_row(
+            "Target Mode",
+            str(payload["config"]["total_length_target_mode"]),
+        )
     summary.add_row("Prompt Count", str(payload["prompt_count"]))
     summary.add_row(
         "Generation Count",

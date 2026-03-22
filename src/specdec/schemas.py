@@ -8,6 +8,7 @@ class ProposalStep:
     token_id: int
     token_probability: float
     proposal_logit_gap: float | None = None
+    continuation_runtime_ms: float | None = None
     estimated_accept_probability: float | None = None
     expected_continue_value_ms: float | None = None
     continued_by_cost_model: bool | None = None
@@ -28,6 +29,9 @@ class RoundTrace:
     draft_token_ids: list[int]
     draft_token_probabilities: list[float]
     draft_token_logit_gaps: list[float | None] = field(default_factory=list)
+    draft_token_continuation_runtimes_ms: list[float | None] = field(
+        default_factory=list
+    )
     draft_token_estimated_accept_probabilities: list[float | None] = field(
         default_factory=list
     )
@@ -68,6 +72,7 @@ class RoundTrace:
     gating_reason: str | None = None
     proposal_round_state: str | None = None
     next_round_proposal_state: str | None = None
+    target_verify_runtime_ms: float | None = None
     acceptance_probabilities: list[float] = field(default_factory=list)
     uniform_draws: list[float | None] = field(default_factory=list)
     accepted_token_ids: list[int] = field(default_factory=list)
