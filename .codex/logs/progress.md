@@ -371,3 +371,31 @@
 - The remaining problem is no longer “we do not know where time goes,” but rather:
   - how to trade off draft cost, target verify cost, acceptance quality, and
     engineering maintainability well enough to win end-to-end.
+
+## Session: 2026-03-22 Git Initialization And Optimization-Space Review
+
+### Actions taken
+- Initialized the repository as a local Git repo on branch `main`.
+- Created the first baseline commit for the current project state.
+- Reviewed the latest retrospective chain and core maintained-path code to map the
+  remaining optimization space.
+- Wrote a focused follow-up research note:
+  - `.codex/research/optimization_opportunities_20260322.md`
+
+### Git milestone
+- Root commit:
+  - `9285084`
+  - `Initial import of speculative decoding project`
+
+### Main conclusions captured
+- The highest-priority remaining line inside the current HF-native mainline is now:
+  - real `max_decoder_layers` draft sweeps
+  - followed by a simple data-driven cost model for gating / gamma decisions
+  - followed by joint search over draft runtime shaping and round policy
+- Medium-priority work remains around:
+  - further reducing draft single-token calls
+  - lighter deterministic-greedy target information flow
+- Research-grade next-stage directions remain:
+  - self-speculative / early-exit
+  - MTP / multi-token proposal
+  - more decode-native runtime/backend exploration
