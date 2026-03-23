@@ -3879,3 +3879,37 @@
   - rebalanced labels
   - cost-aware class weighting
   - richer action sets
+
+### Current-workspace rerun
+
+- Re-ran the same `runtime_aligned + action_selector_hybrid(weight=0.05)` line
+  after the code landed cleanly in the current workspace.
+- New fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004646_323555.json`
+- New compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_runtime_aligned_hybrid/benchmark_proposal_policy_prompt_set_compare_20260324_011559_602649.json`
+- Rerun aggregate result:
+  - `target_only = 1.923 s`
+  - `runtime_aligned_action_selector = 2.395 s`
+  - `runtime_aligned_action_selector_hybrid_0_05 = 2.401 s`
+  - `best_total_quality = 2.431 s`
+  - `heuristic = 2.458 s`
+- Rerun call pattern:
+  - maintained selector:
+    - `41` target calls
+    - `44` draft calls
+  - hybrid:
+    - `46` target calls
+    - `37` draft calls
+- Rerun correctness stayed worse for hybrid:
+  - maintained selector:
+    - `15 / 24`
+  - hybrid:
+    - `13 / 24`
+- Also tested `selector_regret_weight = 0.01` on fit only:
+  - `validation_selection_accuracy = 0.990964`
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 0.011591`
+- Stable lesson from the rerun:
+  - the earlier negative conclusion was not a one-off noisy run
+  - a lighter regret weight does not fix the stop-dominated supervision

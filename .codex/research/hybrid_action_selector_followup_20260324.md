@@ -182,3 +182,63 @@ Higher-value follow-up directions:
   - over-sampling rare speculative-positive decisions
 - train on richer candidate sets than the current mostly binary stop-vs-len2
   decisions
+
+## Current Workspace Rerun
+
+The same `runtime_aligned + action_selector_hybrid(weight=0.05)` experiment was
+rerun from the clean current workspace after the code landed, and the conclusion
+did not change.
+
+Updated artifacts:
+
+- rerun fit report:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_fit_20260324_004646_323555.json`
+- rerun learned artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004646_323555.json`
+- rerun compare report:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_runtime_aligned_hybrid/benchmark_proposal_policy_prompt_set_compare_20260324_011559_602649.json`
+
+Rerun aggregate wall time:
+
+- `target_only = 1.923 s`
+- `runtime_aligned_action_selector = 2.395 s`
+- `runtime_aligned_action_selector_hybrid_0_05 = 2.401 s`
+- `best_total_quality = 2.431 s`
+- `heuristic = 2.458 s`
+
+Rerun call pattern:
+
+- `runtime_aligned_action_selector`
+  - `41` target calls
+  - `44` draft calls
+  - `74.89%` acceptance
+- `runtime_aligned_action_selector_hybrid_0_05`
+  - `46` target calls
+  - `37` draft calls
+  - `75.02%` acceptance
+
+Rerun correctness against `exact_full_forward`:
+
+- `runtime_aligned_action_selector`
+  - `15 / 24`
+- `runtime_aligned_action_selector_hybrid_0_05`
+  - `13 / 24`
+
+Additional lightweight sweep:
+
+- `weight = 0.01`
+  - fit report:
+    - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_weight001_20260324/learned_round_controller_fit_20260324_005501_606362.json`
+  - artifact:
+    - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_weight001_20260324/learned_round_controller_artifact_20260324_005501_606362.json`
+  - read-back:
+    - `validation_selection_accuracy = 0.990964`
+    - `validation_policy_gain_ms = 0.0`
+    - `validation_regret_ms = 0.011591`
+
+Interpretation of the rerun:
+
+- absolute wall-clock improved relative to the earlier run, but the ranking stayed
+  effectively the same
+- the hybrid controller still trades fewer draft calls for more target calls
+- lighter regret weight did not rescue the supervision collapse

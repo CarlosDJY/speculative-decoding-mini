@@ -2003,3 +2003,53 @@
 - Next higher-value follow-up:
   - fix label imbalance / action richness first
   - not just sweep `selector_regret_weight`
+
+## 2026-03-24: hybrid action-selector rerun on current workspace
+
+### Actions taken
+
+- Re-ran the maintained `runtime_aligned + action_selector_hybrid(weight=0.05)`
+  fit from the clean current workspace.
+- Updated the maintained hybrid config to point at the rerun artifact:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_hybrid_regret_0_05_large_train_round_start_gate_20260324.yaml`
+- Re-ran the shared-process prompt-set compare against:
+  - heuristic
+  - maintained `runtime_aligned_action_selector`
+  - `best_total_quality`
+  - hybrid `weight=0.05`
+- Ran one additional fit-only lightweight sweep:
+  - `selector_regret_weight = 0.01`
+
+### Key artifacts
+
+- rerun fit:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_fit_20260324_004646_323555.json`
+- rerun compare:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_runtime_aligned_hybrid/benchmark_proposal_policy_prompt_set_compare_20260324_011559_602649.json`
+- lightweight sweep fit:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_weight001_20260324/learned_round_controller_fit_20260324_005501_606362.json`
+
+### Outcome
+
+- The rerun preserved the same ranking:
+  - `target_only = 1.923 s`
+  - `runtime_aligned_action_selector = 2.395 s`
+  - `runtime_aligned_action_selector_hybrid_0_05 = 2.401 s`
+  - `best_total_quality = 2.431 s`
+  - `heuristic = 2.458 s`
+- Hybrid still traded:
+  - fewer draft calls:
+    - `44 -> 37`
+  - for more target calls:
+    - `41 -> 46`
+- Correctness still regressed for hybrid:
+  - `15 / 24 -> 13 / 24`
+- The `0.01` fit-only sweep became even more conservative:
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 0.011591`
+
+### Stable conclusion
+
+- The earlier hybrid negative result reproduced on the current workspace.
+- Small regret-weight sweeps are lower value than fixing the stop-dominated
+  supervision distribution.

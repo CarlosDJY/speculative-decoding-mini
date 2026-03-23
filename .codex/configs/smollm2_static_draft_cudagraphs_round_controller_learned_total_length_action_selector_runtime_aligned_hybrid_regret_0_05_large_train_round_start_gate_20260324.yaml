@@ -32,7 +32,7 @@ decode:
     - 18.4525
     - 25.9525
   proposal_cost_model_acceptance_calibration_path: outputs/analysis/acceptance_calibration_20260322_204415_433705.json
-  proposal_cost_model_learned_controller_path: outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004455_842194.json
+  proposal_cost_model_learned_controller_path: outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004646_323555.json
   proposal_cost_model_observed_quality_weight: 0.5
   proposal_cost_model_margin_ms: 0.0
   proposal_cost_model_round_start_target_only_gate: true
