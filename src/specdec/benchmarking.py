@@ -130,6 +130,12 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
             config.decode.proposal_cost_model_observed_quality_weight
         ),
         "proposal_cost_model_margin_ms": config.decode.proposal_cost_model_margin_ms,
+        "proposal_cost_model_round_start_target_only_gate": (
+            config.decode.proposal_cost_model_round_start_target_only_gate
+        ),
+        "proposal_cost_model_target_only_step_ms": (
+            config.decode.proposal_cost_model_target_only_step_ms
+        ),
         "round_single_step_after_correction": (
             config.decode.round_single_step_after_correction
         ),
@@ -201,6 +207,12 @@ def _round_controller_decode_config_payload(decode_config: DecodeConfig) -> dict
             decode_config.proposal_cost_model_observed_quality_weight
         ),
         "proposal_cost_model_margin_ms": decode_config.proposal_cost_model_margin_ms,
+        "proposal_cost_model_round_start_target_only_gate": (
+            decode_config.proposal_cost_model_round_start_target_only_gate
+        ),
+        "proposal_cost_model_target_only_step_ms": (
+            decode_config.proposal_cost_model_target_only_step_ms
+        ),
     }
 
 
@@ -2200,6 +2212,7 @@ def fit_transformers_learned_round_controller_config(
         proposal_logit_gap_threshold=None,
         proposal_logit_gap_start_step=1,
         proposal_cost_model_controller=False,
+        proposal_cost_model_round_start_target_only_gate=False,
     )
     collect_controller_training_timings = (
         round_selection_mode == "learned_total_length"
@@ -2734,6 +2747,10 @@ def _derive_draft_operation_counts(
     all_accepted_extra_rounds = sum(trace.extra_token_id is not None for trace in traces)
     final_round_skipped_catchup = bool(traces and traces[-1].extra_token_id is not None)
     catchup_calls = max(0, all_accepted_extra_rounds - int(final_round_skipped_catchup))
+    target_only_rounds = sum(trace.target_only_token_id is not None for trace in traces)
+    final_round_skipped_target_only_catchup = bool(
+        traces and traces[-1].target_only_token_id is not None
+    )
     return {
         "proposal_append_token_calls": proposal_append_token_calls,
         "rejection_rounds": len(rejection_rounds),
@@ -2746,6 +2763,14 @@ def _derive_draft_operation_counts(
         "all_accepted_extra_rounds": all_accepted_extra_rounds,
         "all_accepted_catchup_calls": catchup_calls,
         "final_round_skipped_catchup": final_round_skipped_catchup,
+        "target_only_rounds": target_only_rounds,
+        "target_only_catchup_calls": max(
+            0,
+            target_only_rounds - int(final_round_skipped_target_only_catchup),
+        ),
+        "final_round_skipped_target_only_catchup": (
+            final_round_skipped_target_only_catchup
+        ),
         "round_count": len(traces),
     }
 
@@ -2840,6 +2865,7 @@ def _estimate_draft_decoder_layer_time_ms_by_label(
 ) -> dict[str, float]:
     proposal_calls = int(operation_counts["proposal_append_token_calls"])
     catchup_calls = int(operation_counts["all_accepted_catchup_calls"])
+    target_only_catchup_calls = int(operation_counts.get("target_only_catchup_calls", 0))
     estimated = {
         "draft.proposal_append_token": round(
             proposal_calls * shadow_decoder_layer_cost_ms.get("append_token_1", 0.0),
@@ -2847,6 +2873,10 @@ def _estimate_draft_decoder_layer_time_ms_by_label(
         ),
         "draft.all_accepted_catchup_append_tokens": round(
             catchup_calls * shadow_decoder_layer_cost_ms.get("append_tokens_2", 0.0),
+            6,
+        ),
+        "draft.target_only_catchup_append_token": round(
+            target_only_catchup_calls * shadow_decoder_layer_cost_ms.get("append_token_1", 0.0),
             6,
         ),
     }

@@ -50,6 +50,7 @@ def test_build_learned_round_controller_total_length_feature_dict_encodes_candid
         observed_cumulative_accept_probabilities=[0.9],
         observed_prior_cumulative_accept_probabilities=[0.8],
         quality_adjustment=0.25,
+        stop_candidate_total_length=1,
         candidate_total_length=2,
         candidate_cumulative_accept_probabilities=[0.9, 0.7],
         candidate_expected_emitted_tokens=2.7,

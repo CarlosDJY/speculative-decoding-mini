@@ -317,12 +317,15 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
             proposal_cost_model_future_token_value_ms=50.9,
             proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
             proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
-            proposal_cost_model_round_selection_mode="greedy_marginal",
+            proposal_cost_model_round_selection_mode="learned_total_length",
+            proposal_cost_model_learned_controller_path="outputs/analysis/learned.json",
             proposal_cost_model_after_full_accept_logit_gap_threshold=1.0,
             proposal_cost_model_gap_logit_midpoint=1.25,
             proposal_cost_model_gap_logit_scale=1.5,
             proposal_cost_model_observed_quality_weight=0.75,
             proposal_cost_model_margin_ms=2.0,
+            proposal_cost_model_round_start_target_only_gate=True,
+            proposal_cost_model_target_only_step_ms=19.5,
             round_single_step_after_low_accept_rounds=2,
             round_single_step_low_accept_max_accepted_tokens=1,
             max_new_tokens=16,
@@ -344,12 +347,18 @@ def test_shared_generation_config_payload_includes_round_gating_fields() -> None
         payload["proposal_cost_model_acceptance_calibration_path"]
         == "outputs/analysis/demo.json"
     )
-    assert payload["proposal_cost_model_round_selection_mode"] == "greedy_marginal"
+    assert payload["proposal_cost_model_round_selection_mode"] == "learned_total_length"
+    assert (
+        payload["proposal_cost_model_learned_controller_path"]
+        == "outputs/analysis/learned.json"
+    )
     assert payload["proposal_cost_model_after_full_accept_logit_gap_threshold"] == 1.0
     assert payload["proposal_cost_model_gap_logit_midpoint"] == 1.25
     assert payload["proposal_cost_model_gap_logit_scale"] == 1.5
     assert payload["proposal_cost_model_observed_quality_weight"] == 0.75
     assert payload["proposal_cost_model_margin_ms"] == 2.0
+    assert payload["proposal_cost_model_round_start_target_only_gate"] is True
+    assert payload["proposal_cost_model_target_only_step_ms"] == 19.5
     assert payload["round_single_step_after_low_accept_rounds"] == 2
     assert payload["round_single_step_low_accept_max_accepted_tokens"] == 1
     assert payload["target_verify_mode"] == "cached_batched"

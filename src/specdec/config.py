@@ -55,6 +55,8 @@ class DecodeConfig:
     proposal_cost_model_gap_logit_scale: float = 2.0
     proposal_cost_model_observed_quality_weight: float = 0.0
     proposal_cost_model_margin_ms: float = 0.0
+    proposal_cost_model_round_start_target_only_gate: bool = False
+    proposal_cost_model_target_only_step_ms: float | None = None
     round_single_step_after_correction: bool = False
     round_single_step_logit_gap_threshold: float | None = None
     round_single_step_after_zero_accept_rounds: int | None = None
@@ -108,6 +110,30 @@ class DecodeConfig:
             raise ValueError(
                 "proposal_cost_model_round_selection_mode must be one of: "
                 "best_total_score, greedy_marginal, learned_binary, learned_total_length"
+            )
+        if (
+            self.proposal_cost_model_round_start_target_only_gate
+            and not self.proposal_cost_model_controller
+        ):
+            raise ValueError(
+                "proposal_cost_model_round_start_target_only_gate requires "
+                "proposal_cost_model_controller to be enabled."
+            )
+        if (
+            self.proposal_cost_model_round_start_target_only_gate
+            and self.proposal_cost_model_mode != "round"
+        ):
+            raise ValueError(
+                "proposal_cost_model_round_start_target_only_gate requires "
+                "proposal_cost_model_mode='round'."
+            )
+        if (
+            self.proposal_cost_model_round_start_target_only_gate
+            and self.proposal_cost_model_round_selection_mode != "learned_total_length"
+        ):
+            raise ValueError(
+                "proposal_cost_model_round_start_target_only_gate currently requires "
+                "proposal_cost_model_round_selection_mode='learned_total_length'."
             )
         if (
             self.proposal_cost_model_controller
@@ -170,6 +196,13 @@ class DecodeConfig:
             and self.proposal_cost_model_target_verify_ms <= 0.0
         ):
             raise ValueError("proposal_cost_model_target_verify_ms must be > 0 when provided.")
+        if (
+            self.proposal_cost_model_target_only_step_ms is not None
+            and self.proposal_cost_model_target_only_step_ms <= 0.0
+        ):
+            raise ValueError(
+                "proposal_cost_model_target_only_step_ms must be > 0 when provided."
+            )
         if self.proposal_cost_model_target_verify_ms_by_proposal_length is not None:
             if not self.proposal_cost_model_target_verify_ms_by_proposal_length:
                 raise ValueError(
@@ -429,6 +462,13 @@ def _load_decode_config(data: dict) -> DecodeConfig:
             raw.get("proposal_cost_model_observed_quality_weight", 0.0)
         ),
         proposal_cost_model_margin_ms=float(raw.get("proposal_cost_model_margin_ms", 0.0)),
+        proposal_cost_model_round_start_target_only_gate=bool(
+            raw.get("proposal_cost_model_round_start_target_only_gate", False)
+        ),
+        proposal_cost_model_target_only_step_ms=_load_optional_float(
+            raw,
+            key="proposal_cost_model_target_only_step_ms",
+        ),
         round_single_step_after_correction=bool(
             raw.get("round_single_step_after_correction", False)
         ),

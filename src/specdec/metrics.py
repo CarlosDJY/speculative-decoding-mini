@@ -13,7 +13,9 @@ class MetricsTracker:
     accepted_tokens: int = 0
     corrected_tokens: int = 0
     extra_target_tokens: int = 0
+    target_only_tokens: int = 0
     single_step_rounds: int = 0
+    target_only_rounds: int = 0
     single_step_rounds_after_correction: int = 0
     single_step_rounds_from_logit_gap: int = 0
     single_step_rounds_from_zero_accept_cooldown: int = 0
@@ -41,7 +43,14 @@ class MetricsTracker:
         self.extra_target_tokens += 1
         self.emitted_tokens += 1
 
+    def record_target_only_token(self) -> None:
+        self.target_only_tokens += 1
+        self.emitted_tokens += 1
+
     def record_round(self, *, round_mode: str, gating_reason: str | None) -> None:
+        if round_mode == "target_only":
+            self.target_only_rounds += 1
+            return
         if round_mode != "single_step":
             return
         self.single_step_rounds += 1
@@ -62,7 +71,9 @@ class MetricsTracker:
             accepted_tokens=self.accepted_tokens,
             corrected_tokens=self.corrected_tokens,
             extra_target_tokens=self.extra_target_tokens,
+            target_only_tokens=self.target_only_tokens,
             single_step_rounds=self.single_step_rounds,
+            target_only_rounds=self.target_only_rounds,
             single_step_rounds_after_correction=self.single_step_rounds_after_correction,
             single_step_rounds_from_logit_gap=self.single_step_rounds_from_logit_gap,
             single_step_rounds_from_zero_accept_cooldown=(

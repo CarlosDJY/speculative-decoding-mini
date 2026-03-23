@@ -73,12 +73,14 @@ class RoundTrace:
     proposal_round_state: str | None = None
     next_round_proposal_state: str | None = None
     target_verify_runtime_ms: float | None = None
+    round_controller_selected_total_length: int | None = None
     acceptance_probabilities: list[float] = field(default_factory=list)
     uniform_draws: list[float | None] = field(default_factory=list)
     accepted_token_ids: list[int] = field(default_factory=list)
     rejection_index: int | None = None
     correction_token_id: int | None = None
     extra_token_id: int | None = None
+    target_only_token_id: int | None = None
     used_correction_fallback: bool = False
 
 
@@ -93,6 +95,8 @@ class DecodingMetrics:
     emitted_tokens: int
     stopped_by_eos: bool
     single_step_rounds: int = 0
+    target_only_tokens: int = 0
+    target_only_rounds: int = 0
     single_step_rounds_after_correction: int = 0
     single_step_rounds_from_logit_gap: int = 0
     single_step_rounds_from_zero_accept_cooldown: int = 0

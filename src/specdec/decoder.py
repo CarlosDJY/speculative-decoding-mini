@@ -24,6 +24,7 @@ from .forward_breakdown import forward_breakdown_scope
 from .learned_controller import (
     LearnedRoundControllerArtifact,
     build_learned_round_controller_feature_dict,
+    build_learned_round_controller_target_only_candidate_info,
     build_learned_round_controller_total_length_candidate_infos,
     build_learned_round_controller_total_length_feature_dict,
 )
@@ -204,9 +205,17 @@ class SpeculativeDecoder:
         while len(generated_ids) < self.decode_config.max_new_tokens:
             remaining = self.decode_config.max_new_tokens - len(generated_ids)
             draft_round_prefix_length = draft_session.prefix_length
+            previous_round_state_label = resolve_previous_round_state_label_from_summary(
+                previous_round_mode=previous_round_mode,
+                previous_round_accepted_count=previous_round_accepted_count,
+                previous_round_had_rejection=previous_round_had_rejection,
+                low_accept_max_accepted_tokens=self._proposal_cost_model_low_accept_max(),
+            )
             round_mode, gating_reason = self._resolve_round_mode(
                 draft_session=draft_session,
                 remaining=remaining,
+                proposal_length_cap=min(current_round_gamma, remaining),
+                previous_round_state_label=previous_round_state_label,
                 force_single_step_next_round=force_single_step_next_round,
                 single_step_cooldown_remaining=single_step_cooldown_remaining,
                 single_step_cooldown_reason=single_step_cooldown_reason,
@@ -220,16 +229,51 @@ class SpeculativeDecoder:
                 if single_step_cooldown_remaining <= 0:
                     single_step_cooldown_reason = None
             metrics.record_round(round_mode=round_mode, gating_reason=gating_reason)
+            if round_mode == "target_only":
+                trace = self._create_round_trace(
+                    round_index=round_index,
+                    proposal_steps=[],
+                    collect_traces=collect_traces,
+                    round_mode=round_mode,
+                    gating_reason=gating_reason,
+                    proposal_round_state=previous_round_state_label,
+                )
+                (
+                    draft_session,
+                    target_session,
+                    deferred_target_token_id,
+                    stopped_by_eos,
+                ) = self._execute_target_only_round(
+                    draft_session=draft_session,
+                    target_session=target_session,
+                    deferred_target_token_id=deferred_target_token_id,
+                    full_ids=full_ids,
+                    generated_ids=generated_ids,
+                    trace=trace,
+                    metrics=metrics,
+                )
+                if trace is not None:
+                    trace.next_round_proposal_state = resolve_next_round_proposal_state_label(
+                        round_mode=round_mode,
+                        accepted_count=0,
+                        draft_token_count=0,
+                        correction_token_id=None,
+                        low_accept_max_accepted_tokens=(
+                            self._proposal_cost_model_low_accept_max()
+                        ),
+                    )
+                    traces.append(trace)
+                previous_round_mode = round_mode
+                previous_round_accepted_count = 0
+                previous_round_had_rejection = False
+                round_index += 1
+                if stopped_by_eos:
+                    break
+                continue
             proposal_length = (
                 1 if round_mode == "single_step" else min(current_round_gamma, remaining)
             )
             allow_extra_target_token = round_mode != "single_step"
-            previous_round_state_label = resolve_previous_round_state_label_from_summary(
-                previous_round_mode=previous_round_mode,
-                previous_round_accepted_count=previous_round_accepted_count,
-                previous_round_had_rejection=previous_round_had_rejection,
-                low_accept_max_accepted_tokens=self._proposal_cost_model_low_accept_max(),
-            )
             (
                 proposal_steps,
                 proposal_distributions,
@@ -855,6 +899,11 @@ class SpeculativeDecoder:
         if event == "extra":
             metrics.record_extra_target_token()
             return
+        if event == "target_only":
+            metrics.record_target_only_token()
+            if trace is not None:
+                trace.target_only_token_id = token_id
+            return
         raise ValueError(f"Unsupported append event: {event}")
 
     def _create_round_trace(
@@ -964,6 +1013,14 @@ class SpeculativeDecoder:
         return self._uses_round_level_cost_model_controller() and (
             self.decode_config.proposal_cost_model_round_selection_mode
             in {"learned_binary", "learned_total_length"}
+        )
+
+    def _uses_round_start_target_only_gate(self) -> bool:
+        return (
+            self._uses_round_level_cost_model_controller()
+            and self.decode_config.proposal_cost_model_round_selection_mode
+            == "learned_total_length"
+            and bool(self.decode_config.proposal_cost_model_round_start_target_only_gate)
         )
 
     def _proposal_cost_model_low_accept_max(self) -> int:
@@ -1494,6 +1551,7 @@ class SpeculativeDecoder:
                     observed_prior_cumulative_accept_probabilities
                 ),
                 quality_adjustment=quality_adjustment,
+                stop_candidate_total_length=observed_count,
                 candidate_total_length=candidate_info.total_length,
                 candidate_cumulative_accept_probabilities=(
                     candidate_info.cumulative_accept_probabilities
@@ -1822,6 +1880,8 @@ class SpeculativeDecoder:
         *,
         draft_session: ModelSession,
         remaining: int,
+        proposal_length_cap: int,
+        previous_round_state_label: str,
         force_single_step_next_round: bool,
         single_step_cooldown_remaining: int,
         single_step_cooldown_reason: str | None,
@@ -1834,6 +1894,13 @@ class SpeculativeDecoder:
             return "single_step", single_step_cooldown_reason
         if self._should_use_round_start_single_step_logit_gap(draft_session.current_logits):
             return "single_step", "round_start_logit_gap"
+        if self._should_use_round_start_target_only(
+            logits=draft_session.current_logits,
+            proposal_length_cap=proposal_length_cap,
+            remaining_generation_budget=remaining,
+            previous_round_state_label=previous_round_state_label,
+        ):
+            return "target_only", "learned_round_start_target_only"
         return "speculative", None
 
     @profiled("decoder.round_start_logit_gap")
@@ -1845,6 +1912,179 @@ class SpeculativeDecoder:
             return False
         _, proposal_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(logits)
         return proposal_logit_gap < threshold
+
+    @profiled("decoder.round_start_target_only")
+    def _should_use_round_start_target_only(
+        self,
+        *,
+        logits: torch.Tensor,
+        proposal_length_cap: int,
+        remaining_generation_budget: int,
+        previous_round_state_label: str,
+    ) -> bool:
+        if not self._uses_round_start_target_only_gate():
+            return False
+        if not self._uses_deterministic_greedy_verify():
+            return False
+        if proposal_length_cap <= 0:
+            return False
+        artifact = self._learned_round_controller_artifact
+        if artifact is None:
+            raise RuntimeError(
+                "Round-start target-only gating requires a loaded learned controller."
+            )
+        if self._acceptance_calibration_model is None:
+            raise RuntimeError(
+                "Round-start target-only gating requires a loaded acceptance calibration."
+            )
+
+        _, proposal_logit_gap = self._greedy_token_id_and_logit_gap_from_logits(logits)
+        observed_proposal_logit_gaps = [proposal_logit_gap]
+        observed_count = 1
+        observed_cumulative_accept_probabilities: list[float] = []
+        estimated_accept_probability, _ = (
+            self._estimate_cost_model_accept_probability_and_context_from_logit_gap(
+                proposal_logit_gap=proposal_logit_gap,
+                previous_round_state_label=previous_round_state_label,
+                step_index=1,
+            )
+        )
+        observed_cumulative_accept_probabilities.append(
+            self._clamp_cumulative_accept_probability(
+                probability=estimated_accept_probability,
+                previous_cumulative_accept_probability=None,
+            )
+        )
+        observed_prior_cumulative_accept_probabilities = (
+            self._estimate_round_controller_prior_cumulative_accept_probabilities(
+                observed_count=observed_count,
+                previous_round_state_label=previous_round_state_label,
+            )
+        )
+        quality_adjustment = self._resolve_round_level_quality_adjustment(
+            observed_accept_probabilities=observed_cumulative_accept_probabilities,
+            previous_round_state_label=previous_round_state_label,
+        )
+        candidate_infos = [
+            build_learned_round_controller_target_only_candidate_info(
+                decode_config=self.decode_config,
+            ),
+            *build_learned_round_controller_total_length_candidate_infos(
+                observed_proposal_logit_gaps=observed_proposal_logit_gaps,
+                observed_cumulative_accept_probabilities=(
+                    observed_cumulative_accept_probabilities
+                ),
+                proposal_length_cap=proposal_length_cap,
+                remaining_generation_budget=remaining_generation_budget,
+                previous_round_state_label=previous_round_state_label,
+                quality_adjustment=quality_adjustment,
+                acceptance_calibration_model=self._acceptance_calibration_model,
+                draft_layer_variant_label=self._draft_layer_variant_label,
+                decode_config=self.decode_config,
+            )[0],
+        ]
+        stop_candidate_info = next(
+            candidate_info
+            for candidate_info in candidate_infos
+            if candidate_info.total_length == 0
+        )
+        selected_total_length, _ = max(
+            (
+                (
+                    candidate_info.total_length,
+                    artifact.predict_candidate_utility_ms(
+                        build_learned_round_controller_total_length_feature_dict(
+                            observed_proposal_logit_gaps=[
+                                float(gap) for gap in observed_proposal_logit_gaps
+                            ],
+                            observed_count=observed_count,
+                            proposal_length_cap=proposal_length_cap,
+                            remaining_generation_budget=remaining_generation_budget,
+                            previous_round_state_label=previous_round_state_label,
+                            observed_cumulative_accept_probabilities=list(
+                                observed_cumulative_accept_probabilities
+                            ),
+                            observed_prior_cumulative_accept_probabilities=list(
+                                observed_prior_cumulative_accept_probabilities
+                            ),
+                            quality_adjustment=quality_adjustment,
+                            stop_candidate_total_length=0,
+                            candidate_total_length=candidate_info.total_length,
+                            candidate_cumulative_accept_probabilities=(
+                                candidate_info.cumulative_accept_probabilities
+                            ),
+                            candidate_expected_emitted_tokens=(
+                                candidate_info.expected_emitted_tokens
+                            ),
+                            stop_candidate_expected_emitted_tokens=(
+                                stop_candidate_info.expected_emitted_tokens
+                            ),
+                            candidate_verify_cost_ms=candidate_info.verify_cost_ms,
+                            candidate_baseline_score_ms=(
+                                candidate_info.baseline_score_ms
+                            ),
+                            stop_candidate_baseline_score_ms=(
+                                stop_candidate_info.baseline_score_ms
+                            ),
+                            stop_candidate_verify_cost_ms=(
+                                stop_candidate_info.verify_cost_ms
+                            ),
+                        )
+                    ),
+                )
+                for candidate_info in candidate_infos
+            ),
+            key=lambda item: (item[1], -item[0]),
+        )
+        return selected_total_length == 0
+
+    def _execute_target_only_round(
+        self,
+        *,
+        draft_session: ModelSession,
+        target_session: ModelSession,
+        deferred_target_token_id: int | None,
+        full_ids: list[int],
+        generated_ids: list[int],
+        trace: RoundTrace | None,
+        metrics: MetricsTracker,
+    ) -> tuple[ModelSession, ModelSession, int | None, bool]:
+        if deferred_target_token_id is not None:
+            with forward_breakdown_scope("target.target_only_sync_append_token"):
+                target_session.append_token(int(deferred_target_token_id))
+            metrics.record_target_call()
+            deferred_target_token_id = None
+
+        current_logits = target_session.current_logits
+        if self._uses_deterministic_greedy_verify():
+            target_only_token_id = self._greedy_token_id_from_logits(current_logits)
+        else:
+            target_distribution = self.sampler.distribution_from_logits(current_logits)
+            target_only_token_id = self.sampler.sample_token(target_distribution)
+
+        self._append_token(
+            token_id=target_only_token_id,
+            full_ids=full_ids,
+            generated_ids=generated_ids,
+            metrics=metrics,
+            trace=trace,
+            event="target_only",
+        )
+        stopped_by_eos = self._is_eos(target_only_token_id)
+        if stopped_by_eos or len(generated_ids) >= self.decode_config.max_new_tokens:
+            return draft_session, target_session, deferred_target_token_id, stopped_by_eos
+
+        with forward_breakdown_scope("draft.target_only_catchup_append_token"):
+            draft_session.append_token(int(target_only_token_id))
+        metrics.record_draft_call()
+
+        if self._should_defer_target_token_after_commit():
+            deferred_target_token_id = int(target_only_token_id)
+        else:
+            with forward_breakdown_scope("target.target_only_commit_append_token"):
+                target_session.append_token(int(target_only_token_id))
+            metrics.record_target_call()
+        return draft_session, target_session, deferred_target_token_id, stopped_by_eos
 
     def _should_start_zero_accept_cooldown(
         self,

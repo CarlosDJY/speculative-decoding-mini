@@ -1,0 +1,48 @@
+runtime: transformers
+
+draft_model:
+  model_name: HuggingFaceTB/SmolLM2-135M
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: static
+  compile_enabled: true
+  compile_fullgraph: false
+  compile_dynamic: null
+  compile_backend: cudagraphs
+  compile_mode: null
+
+target_model:
+  model_name: HuggingFaceTB/SmolLM2-1.7B
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: dynamic
+
+decode:
+  gamma: 2
+  proposal_cost_model_controller: true
+  proposal_cost_model_mode: round
+  proposal_cost_model_round_selection_mode: learned_total_length
+  proposal_cost_model_draft_append_ms: 27.39
+  proposal_cost_model_future_token_value_ms: 42.0
+  proposal_cost_model_target_verify_ms_by_proposal_length:
+    - 18.4525
+    - 25.9525
+  proposal_cost_model_acceptance_calibration_path: outputs/analysis/acceptance_calibration_20260322_204415_433705.json
+  proposal_cost_model_learned_controller_path: outputs/analysis/learned_round_controller_round_start_gate_20260323/learned_round_controller_artifact_20260323_115841_175997.json
+  proposal_cost_model_observed_quality_weight: 0.5
+  proposal_cost_model_margin_ms: 0.0
+  proposal_cost_model_round_start_target_only_gate: true
+  max_new_tokens: 64
+  stop_on_eos: true
+  target_verify_mode: cached_batched
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

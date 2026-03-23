@@ -1689,6 +1689,70 @@ def test_learned_round_level_controller_can_stop_with_low_artifact_confidence(
     )
 
 
+def test_learned_total_length_round_start_target_only_gate_uses_target_only_rounds(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    calibration_path = _write_minimal_round_acceptance_calibration(
+        tmp_path,
+        layer_label=draft.model_name,
+    )
+    learned_artifact_path = _write_total_length_learned_round_controller_artifact(
+        tmp_path,
+        name="round_start_target_only",
+        candidate_total_length_weight=-1.0,
+    )
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_round_selection_mode="learned_total_length",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        proposal_cost_model_learned_controller_path=str(learned_artifact_path),
+        proposal_cost_model_round_start_target_only_gate=True,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert result.generated_token_ids == baseline_ids
+    assert result.metrics.target_only_rounds >= 1
+    assert result.metrics.target_only_tokens >= 1
+    assert any(
+        trace.gating_reason == "learned_round_start_target_only"
+        for trace in result.round_traces
+    )
+    assert any(trace.round_mode == "target_only" for trace in result.round_traces)
+    assert all(
+        len(trace.draft_token_ids) == 0
+        for trace in result.round_traces
+        if trace.gating_reason == "learned_round_start_target_only"
+    )
+    assert all(
+        trace.target_only_token_id is not None
+        for trace in result.round_traces
+        if trace.round_mode == "target_only"
+    )
+
+
 @pytest.mark.parametrize(
     ("artifact_name", "candidate_total_length_weight", "expected_selected_total_length"),
     [
@@ -1764,6 +1828,78 @@ def test_learned_total_length_round_level_controller_selects_expected_total_leng
         assert all(len(trace.draft_token_ids) == 1 for trace in result.round_traces)
     else:
         assert any(len(trace.draft_token_ids) == 2 for trace in result.round_traces)
+
+
+def test_learned_total_length_round_start_target_only_gate_switches_round_mode(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    calibration_path = _write_minimal_round_acceptance_calibration(
+        tmp_path,
+        layer_label=draft.model_name,
+    )
+    learned_artifact_path = _write_total_length_learned_round_controller_artifact(
+        tmp_path,
+        name="round_start_stop",
+        candidate_total_length_weight=-1.0,
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+    base_kwargs = dict(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_round_selection_mode="learned_total_length",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        proposal_cost_model_learned_controller_path=str(learned_artifact_path),
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+
+    without_gate = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(**base_kwargs),
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    with_gate = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=DecodeConfig(
+            **base_kwargs,
+            proposal_cost_model_round_start_target_only_gate=True,
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+    baseline_ids = generate_autoregressive(
+        target,
+        [],
+        decode_config=DecodeConfig(
+            **base_kwargs,
+            proposal_cost_model_round_start_target_only_gate=True,
+        ),
+        sampling_config=sampling_config,
+        seed=7,
+    )
+
+    assert without_gate.generated_token_ids == baseline_ids
+    assert with_gate.generated_token_ids == baseline_ids
+    assert any(trace.round_mode == "speculative" for trace in without_gate.round_traces)
+    assert any(trace.extra_token_id is not None for trace in without_gate.round_traces)
+    assert any(
+        trace.gating_reason == "learned_round_start_target_only"
+        for trace in with_gate.round_traces
+    )
+    assert any(trace.round_mode == "target_only" for trace in with_gate.round_traces)
+    assert all(
+        len(trace.draft_token_ids) == 0
+        for trace in with_gate.round_traces
+        if trace.gating_reason == "learned_round_start_target_only"
+    )
 
 
 def _build_models() -> tuple[BigramModelAdapter, BigramModelAdapter]:

@@ -290,10 +290,8 @@ def test_load_transformers_run_config_reads_round_cost_model_selection_controls(
     assert config.decode.proposal_cost_model_after_full_accept_logit_gap_threshold == 1.0
 
 
-@pytest.mark.parametrize("round_selection_mode", ["learned_binary", "learned_total_length"])
 def test_load_transformers_run_config_reads_learned_round_controller_path(
     tmp_path: Path,
-    round_selection_mode: str,
 ) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -308,12 +306,14 @@ def test_load_transformers_run_config_reads_learned_round_controller_path(
                 "  gamma: 2",
                 "  proposal_cost_model_controller: true",
                 "  proposal_cost_model_mode: round",
-                f"  proposal_cost_model_round_selection_mode: {round_selection_mode}",
+                "  proposal_cost_model_round_selection_mode: learned_total_length",
                 "  proposal_cost_model_draft_append_ms: 27.4",
                 "  proposal_cost_model_future_token_value_ms: 50.9",
                 "  proposal_cost_model_target_verify_ms_by_proposal_length: [18.4, 24.0]",
                 "  proposal_cost_model_acceptance_calibration_path: outputs/analysis/demo.json",
                 "  proposal_cost_model_learned_controller_path: outputs/analysis/learned.json",
+                "  proposal_cost_model_round_start_target_only_gate: true",
+                "  proposal_cost_model_target_only_step_ms: 19.5",
                 "  max_new_tokens: 64",
                 "sampling:",
                 "  strategy: greedy",
@@ -325,11 +325,13 @@ def test_load_transformers_run_config_reads_learned_round_controller_path(
 
     config = load_transformers_run_config(config_path)
 
-    assert config.decode.proposal_cost_model_round_selection_mode == round_selection_mode
+    assert config.decode.proposal_cost_model_round_selection_mode == "learned_total_length"
     assert (
         config.decode.proposal_cost_model_learned_controller_path
         == "outputs/analysis/learned.json"
     )
+    assert config.decode.proposal_cost_model_round_start_target_only_gate is True
+    assert config.decode.proposal_cost_model_target_only_step_ms == 19.5
 
 
 @pytest.mark.parametrize("round_selection_mode", ["learned_binary", "learned_total_length"])
@@ -349,6 +351,52 @@ def test_decode_config_rejects_learned_round_controller_without_artifact_path(
             proposal_cost_model_future_token_value_ms=50.9,
             proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
             proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+        )
+
+
+def test_decode_config_rejects_round_start_target_only_gate_without_controller() -> None:
+    with pytest.raises(
+        ValueError,
+        match="proposal_cost_model_round_start_target_only_gate requires "
+        "proposal_cost_model_controller",
+    ):
+        DecodeConfig(
+            gamma=2,
+            proposal_cost_model_round_start_target_only_gate=True,
+        )
+
+
+def test_decode_config_rejects_round_start_target_only_gate_without_round_mode() -> None:
+    with pytest.raises(
+        ValueError,
+        match="proposal_cost_model_round_start_target_only_gate requires "
+        "proposal_cost_model_mode='round'",
+    ):
+        DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_round_start_target_only_gate=True,
+        )
+
+
+def test_decode_config_rejects_round_start_target_only_gate_on_non_total_length_mode() -> None:
+    with pytest.raises(
+        ValueError,
+        match="proposal_cost_model_round_start_target_only_gate currently requires",
+    ):
+        DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_round_selection_mode="learned_binary",
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            proposal_cost_model_learned_controller_path="outputs/analysis/learned.json",
+            proposal_cost_model_round_start_target_only_gate=True,
         )
 
 

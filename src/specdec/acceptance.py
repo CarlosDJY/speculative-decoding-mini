@@ -511,7 +511,7 @@ def resolve_previous_round_state_label_from_summary(
 ) -> str:
     if previous_round_mode is None:
         return PROPOSAL_ROUND_STATE_START
-    if previous_round_mode == "single_step":
+    if previous_round_mode in {"single_step", "target_only"}:
         return PROPOSAL_ROUND_STATE_AFTER_SINGLE_STEP
     if not previous_round_had_rejection:
         return PROPOSAL_ROUND_STATE_AFTER_FULL_ACCEPT
@@ -533,7 +533,7 @@ def resolve_next_round_proposal_state_label(
     correction_token_id: int | None,
     low_accept_max_accepted_tokens: int,
 ) -> str:
-    if round_mode == "single_step":
+    if round_mode in {"single_step", "target_only"}:
         return PROPOSAL_ROUND_STATE_AFTER_SINGLE_STEP
     if correction_token_id is None and accepted_count >= draft_token_count:
         return PROPOSAL_ROUND_STATE_AFTER_FULL_ACCEPT

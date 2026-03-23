@@ -1,0 +1,48 @@
+Speculative decoding is
+The history of machine learning shows that
+In a production Python service, the most important reliability practice is
+When designing a runtime system, one useful mental model is
+The capital of France is
+A concise explanation of gradient descent is
+To optimize GPU inference, engineers often need to
+The main tradeoff in caching is
+An effective software engineering workflow usually includes
+In natural language processing, tokenization matters because
+When debugging a distributed system, a reliable first step is
+A good benchmark should control for
+The purpose of a KV cache in transformer decoding is
+If a controller makes decisions using noisy measurements, it should
+In CUDA programming, throughput often depends on
+A maintainable research codebase usually separates
+The difference between latency and throughput is
+During model serving, memory pressure can increase when
+One reason speculative decoding can lose wall-clock time is
+To compare two inference strategies fairly, we should
+An acceptance-rate metric by itself can be misleading because
+A practical way to reduce benchmark noise is
+In a greedy decoding path, correctness requires that
+A runtime optimization is only valuable if
+When deploying a model to production, rollback plans matter because
+The easiest performance bug to miss is often
+In a benchmark report, the most useful comparison is
+Model quality and serving cost interact when
+A robust controller should avoid decisions that
+One challenge of cache-aware decoding is
+When wall-clock and token throughput disagree, we should
+A good systems experiment changes one variable at a time because
+If speculative decoding saves target calls but still loses time,
+The value of a smaller draft model depends on
+To understand a runtime bottleneck, engineers usually start with
+When a learned policy overfits a tiny prompt set,
+An exact reference is important in greedy decoding because
+One reason controller tuning is difficult is
+GPU kernels become harder to reason about when
+In a real serving stack, scheduler overhead can matter when
+For a fair ablation study, we should keep fixed
+When a prompt-level win does not generalize, it often means
+An efficient decode runtime tries to minimize
+The most useful learned feature may be
+If a controller can abstain from speculation, it should
+A good training set for a controller should include
+One sign that a heuristic is too brittle is
+The next debugging step after a prompt-set mismatch is
