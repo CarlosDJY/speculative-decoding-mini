@@ -1710,3 +1710,83 @@
   evaluating the new selector artifacts.
 - A real-model smoke fit / compare still remains to be run on top of this code
   path.
+
+## 2026-03-23: real-model action-selector smoke
+
+### Actions taken
+
+- Trained a new real-model learned total-length selector on the maintained
+  SmolLM2 line with:
+  - `target_mode = runtime_aligned`
+  - `training_style = action_selector`
+  - `model_type = mlp`
+  - training prompt file:
+    - `.codex/prompts/learned_round_controller_train_prompts_20260323_large.txt`
+- New artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_20260323/learned_round_controller_artifact_20260323_185256_070225.json`
+- New config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_large_train_round_start_gate_20260323.yaml`
+- Ran a held-out 24-prompt shared-process compare against:
+  - gap-heuristic baseline
+  - maintained `best_total_quality` round controller
+  - old runtime-aligned learned regressor
+
+### Training read-back
+
+- `validation_selection_accuracy = 0.710526`
+- `validation_policy_gain_ms = 0.631156`
+- `validation_regret_ms = 7.045379`
+- artifact mode:
+  - `prediction_mode = candidate_action_logit`
+
+### Compare artifacts
+
+- first smoke:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_action_selector_smoke/benchmark_proposal_policy_prompt_set_compare_20260323_190231_026798.json`
+- richer compare with maintained `best_total_quality`:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_action_selector_with_best_total/benchmark_proposal_policy_prompt_set_compare_20260323_191219_535983.json`
+
+### Aggregate read-back from the richer compare
+
+- `target_only = 1.7182 s`
+- `runtime_aligned_action_selector = 1.9450 s`
+- `best_total_quality = 1.9534 s`
+- `heuristic = 1.9703 s`
+- `runtime_aligned_regressor = 1.9894 s`
+
+### Aggregate call pattern
+
+- action selector:
+  - `41` target calls
+  - `44` draft calls
+  - `74.89%` acceptance
+- best_total_quality:
+  - `40` target calls
+  - `49` draft calls
+  - `68.85%` acceptance
+- old regressor:
+  - `44` target calls
+  - `44` draft calls
+  - `73.24%` acceptance
+
+### Correctness read-back
+
+- exact-full-forward prompt matches on the 24-prompt smoke set:
+  - heuristic:
+    - `17 / 24`
+  - best_total_quality:
+    - `14 / 24`
+  - old regressor:
+    - `15 / 24`
+  - action selector:
+    - `15 / 24`
+- So the selector improved runtime position, but did not materially improve the
+  broader maintained-path correctness picture.
+
+### Outcome
+
+- The action selector is a real improvement over the old learned regressor.
+- It also slightly beat the maintained `best_total_quality` controller on this
+  held-out smoke compare.
+- But the central open problem remains unchanged:
+  - even the improved selector is still clearly slower than `target_only`

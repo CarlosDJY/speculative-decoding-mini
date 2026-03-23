@@ -133,3 +133,51 @@
   - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m py_compile src/specdec/learned_controller.py src/specdec/decoder.py src/specdec/benchmarking.py src/specdec/cli.py tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
   - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py tests/test_config_loader.py -q`
     - `124 passed`
+
+### Real-model action-selector smoke fit and compare
+
+- Trained a new real-model learned total-length artifact with:
+  - `target_mode = runtime_aligned`
+  - `training_style = action_selector`
+  - `model_type = mlp`
+  - large 48-prompt training file:
+    - `.codex/prompts/learned_round_controller_train_prompts_20260323_large.txt`
+- New artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_20260323/learned_round_controller_artifact_20260323_185256_070225.json`
+- New maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_large_train_round_start_gate_20260323.yaml`
+- Key fit read-back:
+  - `validation_selection_accuracy = 0.710526`
+  - `validation_policy_gain_ms = 0.631156`
+  - `prediction_mode = candidate_action_logit`
+- Ran a held-out 24-prompt compare against:
+  - gap-heuristic baseline
+  - current `best_total_quality` controller
+  - old runtime-aligned learned regressor
+- Compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_action_selector_with_best_total/benchmark_proposal_policy_prompt_set_compare_20260323_191219_535983.json`
+- Aggregate wall time ranking:
+  1. `runtime_aligned_action_selector`
+  2. `best_total_quality`
+  3. `heuristic`
+  4. `runtime_aligned_regressor`
+- Aggregate wall times:
+  - `target_only = 1.7182 s`
+  - `runtime_aligned_action_selector = 1.9450 s`
+  - `best_total_quality = 1.9534 s`
+  - `heuristic = 1.9703 s`
+  - `runtime_aligned_regressor = 1.9894 s`
+- Aggregate call pattern:
+  - action selector:
+    - `41` target calls
+    - `44` draft calls
+    - `74.89%` acceptance
+  - old regressor:
+    - `44` target calls
+    - `44` draft calls
+    - `73.24%` acceptance
+- Main conclusion:
+  - the new selector is a real improvement over the old learned regressor
+  - it also slightly edges out the maintained `best_total_quality` controller on
+    this smoke run
+  - but it still does not beat `target_only`

@@ -103,3 +103,14 @@ Phase 5
 - Remaining follow-up:
   - fit a real-model selector artifact
   - run a maintained smoke / compare on the new path
+
+### Follow-up completion
+
+- A real-model selector artifact has now been trained on the maintained SmolLM2
+  line.
+- A held-out 24-prompt smoke compare has also been completed.
+- Current result:
+  - the selector is ahead of the old learned regressor
+  - it also slightly edges out the maintained `best_total_quality` controller on
+    the smoke run
+  - but it still does not beat `target_only`

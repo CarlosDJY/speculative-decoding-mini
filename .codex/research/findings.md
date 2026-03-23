@@ -3606,3 +3606,59 @@
 - Follow-up still pending:
   - train a real-model selector artifact
   - run at least one maintained compare/smoke on the new path
+
+## 2026-03-23 Real-model action-selector smoke result
+
+- That pending follow-up is now complete.
+- Trained a real-model selector artifact on the maintained SmolLM2 path with:
+  - `target_mode = runtime_aligned`
+  - `training_style = action_selector`
+  - `model_type = mlp`
+  - 48-prompt large training file
+- New artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_20260323/learned_round_controller_artifact_20260323_185256_070225.json`
+- Artifact confirms:
+  - `prediction_mode = candidate_action_logit`
+- Key fit metrics:
+  - `validation_selection_accuracy = 0.710526`
+  - `validation_policy_gain_ms = 0.631156`
+  - `validation_regret_ms = 7.045379`
+- Held-out 24-prompt compare against:
+  - gap-heuristic baseline
+  - maintained `best_total_quality` controller
+  - old runtime-aligned learned regressor
+- Aggregate ranking on that smoke compare:
+  1. `runtime_aligned_action_selector`
+  2. `best_total_quality`
+  3. `heuristic`
+  4. `runtime_aligned_regressor`
+- Aggregate wall times:
+  - `target_only = 1.7182 s`
+  - `runtime_aligned_action_selector = 1.9450 s`
+  - `best_total_quality = 1.9534 s`
+  - `heuristic = 1.9703 s`
+  - `runtime_aligned_regressor = 1.9894 s`
+- Aggregate call pattern suggests where the win came from:
+  - old regressor:
+    - `44` target calls
+    - `44` draft calls
+  - action selector:
+    - `41` target calls
+    - `44` draft calls
+  - the selector improved over the regressor mainly by reducing target verify
+    frequency without paying extra draft work
+- Relative to `best_total_quality`, the selector traded:
+  - slightly more target calls:
+    - `41 vs 40`
+  - materially fewer draft calls:
+    - `44 vs 49`
+  - and ended slightly faster overall
+- Important limitation remains:
+  - exact-full-forward prompt matches stayed only at `15 / 24`
+  - this is better than `best_total_quality` (`14 / 24`) but not better than the
+    old regressor in a meaningful way
+  - `target_only` is still clearly faster than every speculative variant
+- Current conclusion:
+  - the decision-level action selector is a real controller improvement
+  - but the repo's central bottleneck is still the maintained runtime path, not
+    the absence of a better controller objective

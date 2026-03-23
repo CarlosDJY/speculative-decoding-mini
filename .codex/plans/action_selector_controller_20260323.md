@@ -40,7 +40,7 @@ with a true decision-level action selector over discrete round actions such as:
 ### Phase 4: Validation
 - [x] update unit tests for artifact loading, training, and runtime selection
 - [x] run targeted tests
-- [ ] run at least one real-model smoke compare if the path is stable
+- [x] run at least one real-model smoke compare if the path is stable
 
 ## Risks
 
@@ -65,7 +65,47 @@ with a true decision-level action selector over discrete round actions such as:
     `select_total_length_candidate(...)` now provide a shared runtime path for both
     artifact types
 - Margin handling:
-  - `proposal_cost_model_margin_ms` is kept only for utility-calibrated
-    `candidate_utility_ms` artifacts
-  - it is bypassed for `candidate_action_logit` artifacts because logits are
-    relative preferences, not millisecond-valued gains
+- `proposal_cost_model_margin_ms` is kept only for utility-calibrated
+  `candidate_utility_ms` artifacts
+- it is bypassed for `candidate_action_logit` artifacts because logits are
+  relative preferences, not millisecond-valued gains
+
+## Real-Model Smoke Result
+
+- Fit command:
+  - `fit-learned-round-controller-config`
+  - base config:
+    - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_runtime_aligned_large_train_round_start_gate_20260323.yaml`
+  - prompt file:
+    - `.codex/prompts/learned_round_controller_train_prompts_20260323_large.txt`
+  - target mode:
+    - `runtime_aligned`
+  - training style:
+    - `action_selector`
+- Output artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_20260323/learned_round_controller_artifact_20260323_185256_070225.json`
+- Training summary:
+  - `validation_selection_accuracy = 0.710526`
+  - `validation_policy_gain_ms = 0.631156`
+  - `validation_regret_ms = 7.045379`
+  - `prediction_mode = candidate_action_logit`
+- Held-out 24-prompt compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_action_selector_with_best_total/benchmark_proposal_policy_prompt_set_compare_20260323_191219_535983.json`
+- Aggregate ranking on that smoke compare:
+  1. `runtime_aligned_action_selector`
+  2. `best_total_quality`
+  3. `heuristic`
+  4. `runtime_aligned_regressor`
+- Aggregate wall time:
+  - `target_only = 1.7182 s`
+  - `runtime_aligned_action_selector = 1.9450 s`
+  - `best_total_quality = 1.9534 s`
+  - `heuristic = 1.9703 s`
+  - `runtime_aligned_regressor = 1.9894 s`
+- Interpretation:
+  - the new selector improved over the old learned regressor
+  - it also edged out the current `best_total_quality` controller on this held-out
+    smoke run
+  - but it is still clearly slower than `target_only`
+  - correctness also did not improve enough to change the broader maintained-path
+    diagnosis
