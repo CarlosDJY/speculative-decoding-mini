@@ -3706,3 +3706,45 @@
     - `175 passed`
   - `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
     - passed
+
+## 2026-03-23 Wall-Clock-Aligned Action-Selector Real-Model Follow-up
+
+- Trained a real-model `wall_clock_aligned` learned total-length action selector on the
+  maintained SmolLM2 line.
+- New fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_20260323/learned_round_controller_artifact_20260323_211410_230811.json`
+- New maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_wall_clock_aligned_large_train_round_start_gate_20260323.yaml`
+- Important measured runtime constant:
+  - `proposal_cost_model_target_only_step_ms = 34.642247`
+- Fit summary:
+  - `validation_selection_accuracy = 0.873494`
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 1.451379`
+- Held-out 24-prompt compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_wall_clock_action_selector/benchmark_proposal_policy_prompt_set_compare_20260323_212949_356853.json`
+- Aggregate wall times:
+  - `target_only = 2.5720 s`
+  - `runtime_aligned_action_selector = 3.4325 s`
+  - `heuristic = 3.4484 s`
+  - `wall_clock_aligned_action_selector = 3.4515 s`
+  - `best_total_quality = 3.4916 s`
+- Aggregate call pattern:
+  - runtime-aligned action selector:
+    - `41` target calls
+    - `44` draft calls
+  - wall-clock-aligned action selector:
+    - `46` target calls
+    - `37` draft calls
+- Correctness against `exact_full_forward`:
+  - heuristic:
+    - `17 / 24`
+  - runtime-aligned action selector:
+    - `15 / 24`
+  - wall-clock-aligned action selector:
+    - `13 / 24`
+- Current interpretation:
+  - the new objective makes the selector more conservative
+  - it suppresses draft continuation, but gives back too much target verify work
+  - on this maintained stack it is not better than the existing
+    `runtime_aligned_action_selector`

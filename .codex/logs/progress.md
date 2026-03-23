@@ -1839,3 +1839,55 @@
   - `runtime_aligned`
   - `wall_clock_aligned`
   on the same prompt-set benchmark.
+
+## 2026-03-23: wall-clock-aligned action-selector real-model compare
+
+### Actions taken
+
+- Trained a maintained real-model learned total-length action selector with:
+  - `target_mode = wall_clock_aligned`
+  - `training_style = action_selector`
+- Measured target-only cost on the fit prompt set and carried the resulting:
+  - `proposal_cost_model_target_only_step_ms = 34.642247`
+  into a new maintained runtime config.
+- Ran a held-out 24-prompt compare against:
+  - `heuristic`
+  - `runtime_aligned_action_selector`
+  - `wall_clock_aligned_action_selector`
+  - `best_total_quality`
+
+### Key artifacts
+
+- fit report:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_20260323/learned_round_controller_fit_20260323_211410_230811.json`
+- learned artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_20260323/learned_round_controller_artifact_20260323_211410_230811.json`
+- maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_wall_clock_aligned_large_train_round_start_gate_20260323.yaml`
+- compare report:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_wall_clock_action_selector/benchmark_proposal_policy_prompt_set_compare_20260323_212949_356853.json`
+
+### Outcome
+
+- The fit looked strong on selection accuracy:
+  - `0.873494`
+- But the decision-level gain metric collapsed:
+  - `validation_policy_gain_ms = 0.0`
+- Real-model compare confirmed the same pattern:
+  - runtime-aligned action selector:
+    - `3.4325 s`
+    - `41` target calls
+    - `44` draft calls
+  - wall-clock-aligned action selector:
+    - `3.4515 s`
+    - `46` target calls
+    - `37` draft calls
+- Interpretation:
+  - the new objective produced a more conservative selector
+  - it successfully reduced draft continuation
+  - but that extra conservatism increased target verify frequency enough to erase
+    the runtime benefit
+- Current standing:
+  - `runtime_aligned_action_selector` remains the stronger learned controller on
+    the maintained prompt-set benchmark
+  - both are still clearly slower than `target_only`

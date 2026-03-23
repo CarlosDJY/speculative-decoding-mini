@@ -109,3 +109,36 @@ with a true decision-level action selector over discrete round actions such as:
   - but it is still clearly slower than `target_only`
   - correctness also did not improve enough to change the broader maintained-path
     diagnosis
+
+## Wall-Clock-Aligned Follow-up
+
+- Follow-up fit:
+  - target mode:
+    - `wall_clock_aligned`
+  - training style:
+    - `action_selector`
+- New fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_20260323/learned_round_controller_artifact_20260323_211410_230811.json`
+- New maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_wall_clock_aligned_large_train_round_start_gate_20260323.yaml`
+- Measured target-only step carried into runtime config:
+  - `34.642247 ms/token`
+- Compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_wall_clock_action_selector/benchmark_proposal_policy_prompt_set_compare_20260323_212949_356853.json`
+- Aggregate result:
+  - `runtime_aligned_action_selector = 3.4325 s`
+  - `heuristic = 3.4484 s`
+  - `wall_clock_aligned_action_selector = 3.4515 s`
+  - `best_total_quality = 3.4916 s`
+- Read-back:
+  - the wall-clock-aligned selector did become more conservative
+  - it cut draft calls:
+    - `44 -> 37`
+  - but increased target calls:
+    - `41 -> 46`
+  - and ended slightly slower overall
+- Conclusion:
+  - the wall-clock baseline is useful supervision, but plain grouped
+    action-selection on that target currently collapses toward a low-upside policy
+  - the next controller step should be more cost-sensitive than a simple discrete
+    cross-entropy fit
