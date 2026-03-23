@@ -73,3 +73,33 @@ Phase 5
 - 当前实现已经通过 toy 路径的核心测试，可作为后续真实模型接入的基线。
 - 后续若接入 `qwen3.5-0.8b` / `qwen3.5-4b`，建议优先沿用当前 `HFModelAdapter` 与 tokenizer signature 校验。
 - 当前已经有环境定义文件、环境脚本、Qwen 配置样例、CLI 与单元测试。
+## 2026-03-23 Action-Selector Follow-up
+- New goal:
+  convert the learned `learned_total_length` path from per-candidate utility
+  regression into a true decision-level action selector over discrete actions.
+- Working action set:
+  - `target_only`
+  - `single_step`
+  - `speculative_len_k` for valid speculative lengths
+- Constraints:
+  - preserve existing heuristic and non-learned controller behavior
+  - minimize artifact and runtime surface-area changes
+  - keep the current grouped-by-decision training example pipeline if possible
+- Planned execution:
+  1. audit artifact, dataset, and runtime coupling
+  2. implement selector training and inference
+  3. update tests
+  4. validate and document results
+
+### Status update
+
+- The decision-level action-selector refactor is now implemented and validated.
+- Delivered:
+  - grouped action-selector training for learned total-length control
+  - backward-compatible runtime support for both
+    `candidate_utility_ms` and `candidate_action_logit`
+  - CLI / benchmarking plumbing for `total_length_training_style`
+  - targeted regression coverage
+- Remaining follow-up:
+  - fit a real-model selector artifact
+  - run a maintained smoke / compare on the new path

@@ -88,3 +88,48 @@
     - `161 passed`
   - `ruff check src/specdec tests`
     - passed
+## 2026-03-23 Action-selector work
+
+- Started the design pass for replacing the learned total-length regressor with
+  a decision-level discrete action selector.
+- Read:
+  - `.codex/plans/task_plan.md`
+  - `.codex/research/findings.md`
+  - `.codex/plans/progress.md`
+- Current focus:
+  - artifact shape
+  - training-label construction from grouped decisions
+  - runtime selection API changes
+  - test impact
+
+### Action-selector implementation complete
+
+- Finished the learned total-length controller refactor so it can now train and
+  run as a true decision-level selector over candidate actions.
+- Kept the existing per-candidate feature representation, but changed the new
+  selector path to optimize grouped cross-entropy over each decision's
+  candidate set.
+- Added a new artifact prediction mode:
+  - `candidate_action_logit`
+- Preserved backward compatibility:
+  - runtime still accepts old `candidate_utility_ms` artifacts
+  - both artifact styles now flow through the same
+    `score_total_length_candidate(...)` / `select_total_length_candidate(...)`
+    runtime API
+- Updated:
+  - `src/specdec/learned_controller.py`
+  - `src/specdec/decoder.py`
+  - `src/specdec/benchmarking.py`
+  - `src/specdec/cli.py`
+- Added regression coverage for:
+  - action-selector artifact fit/save/load
+  - round-level learned total-length runtime with
+    `candidate_action_logit`
+  - round-start `target_only` gating with
+    `candidate_action_logit`
+  - margin-guardrail bypass for selector logits
+  - fit-config plumbing of `total_length_training_style`
+- Validation:
+  - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m py_compile src/specdec/learned_controller.py src/specdec/decoder.py src/specdec/benchmarking.py src/specdec/cli.py tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+  - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py tests/test_config_loader.py -q`
+    - `124 passed`

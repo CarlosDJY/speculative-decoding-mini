@@ -29,6 +29,7 @@ from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
 from .learned_controller import (
     LearnedRoundControllerModelType,
+    LearnedRoundControllerTotalLengthTrainingStyle,
     LearnedRoundControllerTotalLengthTargetMode,
     build_learned_round_controller_dataset_payload,
     build_learned_round_controller_examples,
@@ -2185,6 +2186,9 @@ def fit_transformers_learned_round_controller_config(
     repeat_runs: int = 1,
     model_type: LearnedRoundControllerModelType = "linear",
     total_length_target_mode: LearnedRoundControllerTotalLengthTargetMode = "gain_vs_stop",
+    total_length_training_style: LearnedRoundControllerTotalLengthTrainingStyle = (
+        "action_selector"
+    ),
     hidden_dim: int = 8,
     epochs: int = 200,
     learning_rate: float = 0.05,
@@ -2297,6 +2301,7 @@ def fit_transformers_learned_round_controller_config(
             examples=examples,
             model_type=model_type,
             target_mode=total_length_target_mode,
+            training_style=total_length_training_style,
             hidden_dim=hidden_dim,
             seed=config.seed,
             epochs=epochs,
@@ -2324,6 +2329,8 @@ def fit_transformers_learned_round_controller_config(
         dataset_payload = build_learned_round_controller_total_length_dataset_payload(
             examples=examples,
             model_type=model_type,
+            target_mode=total_length_target_mode,
+            training_style=total_length_training_style,
         )
     else:
         dataset_payload = build_learned_round_controller_dataset_payload(
@@ -2357,6 +2364,11 @@ def fit_transformers_learned_round_controller_config(
             "model_type": model_type,
             "total_length_target_mode": (
                 total_length_target_mode
+                if round_selection_mode == "learned_total_length"
+                else None
+            ),
+            "total_length_training_style": (
+                total_length_training_style
                 if round_selection_mode == "learned_total_length"
                 else None
             ),

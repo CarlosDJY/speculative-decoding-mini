@@ -21,17 +21,23 @@ LearnedRoundControllerModelType = Literal["linear", "mlp"]
 LearnedRoundControllerPredictionMode = Literal[
     "binary_continue_probability",
     "candidate_utility_ms",
+    "candidate_action_logit",
 ]
 LearnedRoundControllerObjectiveType = Literal[
     "binary_continue",
     "total_length_utility",
     "total_length_gain_vs_stop",
     "total_length_runtime_aligned",
+    "total_length_action_selector",
 ]
 LearnedRoundControllerTotalLengthTargetMode = Literal[
     "utility_proxy",
     "gain_vs_stop",
     "runtime_aligned",
+]
+LearnedRoundControllerTotalLengthTrainingStyle = Literal[
+    "regression",
+    "action_selector",
 ]
 LEARNED_ROUND_CONTROLLER_MAX_ABS_GAP = 12.0
 
@@ -280,6 +286,38 @@ class LearnedRoundControllerArtifact:
         if self.target_mean is None or self.target_std is None:
             return prediction
         return prediction * float(self.target_std) + float(self.target_mean)
+
+    def predict_candidate_action_logit(self, feature_dict: dict[str, float]) -> float:
+        if self.prediction_mode != "candidate_action_logit":
+            raise RuntimeError(
+                "predict_candidate_action_logit requires an action-selector artifact."
+            )
+        return self._predict_raw_output(feature_dict)
+
+    def score_total_length_candidate(self, feature_dict: dict[str, float]) -> float:
+        if self.prediction_mode == "candidate_utility_ms":
+            return self.predict_candidate_utility_ms(feature_dict)
+        if self.prediction_mode == "candidate_action_logit":
+            return self.predict_candidate_action_logit(feature_dict)
+        raise RuntimeError(
+            "score_total_length_candidate requires a learned total-length artifact."
+        )
+
+    def select_total_length_candidate(
+        self,
+        candidates: Sequence[tuple[int, dict[str, float]]],
+    ) -> tuple[int, float, dict[int, float]]:
+        if not candidates:
+            raise ValueError("Expected at least one candidate to select from.")
+        score_by_total_length = {
+            int(total_length): self.score_total_length_candidate(feature_dict)
+            for total_length, feature_dict in candidates
+        }
+        selected_total_length, best_score = max(
+            score_by_total_length.items(),
+            key=lambda item: (item[1], -item[0]),
+        )
+        return int(selected_total_length), float(best_score), score_by_total_length
 
 
 @dataclass(frozen=True)
@@ -1477,6 +1515,7 @@ def fit_learned_round_controller_total_length(
     examples: list[LearnedRoundControllerTotalLengthExample],
     model_type: LearnedRoundControllerModelType,
     target_mode: LearnedRoundControllerTotalLengthTargetMode = "gain_vs_stop",
+    training_style: LearnedRoundControllerTotalLengthTrainingStyle = "regression",
     hidden_dim: int = 8,
     seed: int = 7,
     epochs: int = 200,
@@ -1497,6 +1536,10 @@ def fit_learned_round_controller_total_length(
         raise ValueError("validation_fraction must lie in [0.0, 1.0).")
     if target_mode not in {"utility_proxy", "gain_vs_stop", "runtime_aligned"}:
         raise ValueError(f"Unsupported total-length target mode: {target_mode}")
+    if training_style not in {"regression", "action_selector"}:
+        raise ValueError(
+            f"Unsupported total-length training style: {training_style}"
+        )
 
     feature_names = list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES)
     grouped_examples = _group_total_length_examples_by_decision(examples)
@@ -1540,21 +1583,26 @@ def fit_learned_round_controller_total_length(
     feature_means, feature_stds = _compute_feature_normalization(train_rows)
     train_tensor = _standardize_feature_rows(train_rows, feature_means, feature_stds)
     val_tensor = _standardize_feature_rows(val_rows, feature_means, feature_stds)
-    target_mean, target_std = _compute_target_normalization(train_targets)
-    train_target_tensor = _standardize_target_values(
-        train_targets,
-        target_mean=target_mean,
-        target_std=target_std,
-    )
-    val_target_tensor = (
-        _standardize_target_values(
-            val_targets,
+    target_mean: float | None = None
+    target_std: float | None = None
+    train_target_tensor: torch.Tensor | None = None
+    val_target_tensor: torch.Tensor | None = None
+    if training_style == "regression":
+        target_mean, target_std = _compute_target_normalization(train_targets)
+        train_target_tensor = _standardize_target_values(
+            train_targets,
             target_mean=target_mean,
             target_std=target_std,
         )
-        if val_targets
-        else None
-    )
+        val_target_tensor = (
+            _standardize_target_values(
+                val_targets,
+                target_mean=target_mean,
+                target_std=target_std,
+            )
+            if val_targets
+            else None
+        )
 
     torch.manual_seed(seed)
     model = _build_training_model(
@@ -1574,64 +1622,115 @@ def fit_learned_round_controller_total_length(
     for _ in range(epochs):
         model.train()
         optimizer.zero_grad()
-        predictions = model(train_tensor)
-        loss = loss_fn(predictions, train_target_tensor)
-        loss.backward()
-        optimizer.step()
-        final_train_loss = float(loss.item())
-
-        if val_target_tensor is None:
-            continue
-        model.eval()
-        with torch.no_grad():
-            validation_predictions = model(val_tensor)
-            validation_loss = float(
-                loss_fn(validation_predictions, val_target_tensor).item()
+        if training_style == "regression":
+            if train_target_tensor is None:
+                raise RuntimeError("Regression training requires target tensors.")
+            predictions = model(train_tensor)
+            loss = loss_fn(predictions, train_target_tensor)
+            loss.backward()
+            optimizer.step()
+            final_train_loss = float(loss.item())
+        else:
+            train_loss = _compute_action_selector_group_loss(
+                model=model,
+                feature_names=feature_names,
+                feature_means=feature_means,
+                feature_stds=feature_stds,
+                grouped_examples=[
+                    grouped_examples[decision_id] for decision_id in train_decision_ids
+                ],
+                target_mode=target_mode,
             )
-        final_validation_loss = validation_loss
-        if validation_loss < best_validation_loss:
-            best_validation_loss = validation_loss
-            best_state_dict = {
-                key: value.detach().clone() for key, value in model.state_dict().items()
-            }
+            train_loss.backward()
+            optimizer.step()
+            final_train_loss = float(train_loss.item())
+
+        if training_style == "regression":
+            if val_target_tensor is None:
+                continue
+            model.eval()
+            with torch.no_grad():
+                validation_predictions = model(val_tensor)
+                validation_loss = float(
+                    loss_fn(validation_predictions, val_target_tensor).item()
+                )
+            final_validation_loss = validation_loss
+            if validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
+                best_state_dict = {
+                    key: value.detach().clone() for key, value in model.state_dict().items()
+                }
+        else:
+            if not val_decision_ids:
+                continue
+            model.eval()
+            with torch.no_grad():
+                validation_loss_tensor = _compute_action_selector_group_loss(
+                    model=model,
+                    feature_names=feature_names,
+                    feature_means=feature_means,
+                    feature_stds=feature_stds,
+                    grouped_examples=[
+                        grouped_examples[decision_id] for decision_id in val_decision_ids
+                    ],
+                    target_mode=target_mode,
+                )
+            validation_loss = float(validation_loss_tensor.item())
+            final_validation_loss = validation_loss
+            if validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
+                best_state_dict = {
+                    key: value.detach().clone() for key, value in model.state_dict().items()
+                }
 
     model.load_state_dict(best_state_dict)
     model.eval()
 
-    train_predictions = _predict_regression_values(
-        model,
-        train_tensor,
-        target_mean=target_mean,
-        target_std=target_std,
-    )
-    validation_predictions = _predict_regression_values(
-        model,
-        val_tensor,
-        target_mean=target_mean,
-        target_std=target_std,
-    )
+    if training_style == "regression":
+        if target_mean is None or target_std is None:
+            raise RuntimeError("Regression training requires target normalization.")
+        train_predictions = _predict_regression_values(
+            model,
+            train_tensor,
+            target_mean=target_mean,
+            target_std=target_std,
+        )
+        validation_predictions = _predict_regression_values(
+            model,
+            val_tensor,
+            target_mean=target_mean,
+            target_std=target_std,
+        )
+    else:
+        train_predictions = _predict_scalar_outputs(model, train_tensor)
+        validation_predictions = _predict_scalar_outputs(model, val_tensor)
     train_metrics = _evaluate_total_length_selection_metrics(
         examples=train_examples,
-        predicted_utilities=train_predictions,
+        predicted_scores=train_predictions,
         target_mode=target_mode,
     )
     validation_metrics = _evaluate_total_length_selection_metrics(
         examples=val_examples,
-        predicted_utilities=validation_predictions,
+        predicted_scores=validation_predictions,
         target_mode=target_mode,
     )
 
     training_summary = {
         "objective_type": (
-            "total_length_utility"
-            if target_mode == "utility_proxy"
+            "total_length_action_selector"
+            if training_style == "action_selector"
             else (
-                "total_length_gain_vs_stop"
-                if target_mode == "gain_vs_stop"
-                else "total_length_runtime_aligned"
+                "total_length_utility"
+                if target_mode == "utility_proxy"
+                else (
+                    "total_length_gain_vs_stop"
+                    if target_mode == "gain_vs_stop"
+                    else "total_length_runtime_aligned"
+                )
             )
         ),
         "target_mode": target_mode,
+        "training_style": training_style,
         "example_count": len(examples),
         "decision_count": len(grouped_examples),
         "train_example_count": len(train_examples),
@@ -1647,8 +1746,12 @@ def fit_learned_round_controller_total_length(
         "epochs": epochs,
         "learning_rate": learning_rate,
         "hidden_dim": hidden_dim if model_type == "mlp" else None,
-        "target_mean": round(target_mean, 6),
-        "target_std": round(target_std, 6),
+        "target_mean": (
+            None if target_mean is None else round(target_mean, 6)
+        ),
+        "target_std": (
+            None if target_std is None else round(target_std, 6)
+        ),
         "final_train_loss": round(final_train_loss, 6),
         "final_validation_loss": (
             None if final_validation_loss is None else round(final_validation_loss, 6)
@@ -1693,7 +1796,11 @@ def fit_learned_round_controller_total_length(
         feature_names=feature_names,
         feature_means=feature_means,
         feature_stds=feature_stds,
-        prediction_mode="candidate_utility_ms",
+        prediction_mode=(
+            "candidate_action_logit"
+            if training_style == "action_selector"
+            else "candidate_utility_ms"
+        ),
         threshold=None,
         target_mean=target_mean,
         target_std=target_std,
@@ -1764,17 +1871,30 @@ def build_learned_round_controller_total_length_dataset_payload(
     *,
     examples: list[LearnedRoundControllerTotalLengthExample],
     model_type: LearnedRoundControllerModelType,
+    target_mode: LearnedRoundControllerTotalLengthTargetMode = "utility_proxy",
+    training_style: LearnedRoundControllerTotalLengthTrainingStyle = "regression",
 ) -> dict[str, Any]:
     grouped_examples = _group_total_length_examples_by_decision(examples)
+    objective_type: LearnedRoundControllerObjectiveType
+    if training_style == "action_selector":
+        objective_type = "total_length_action_selector"
+    elif target_mode == "gain_vs_stop":
+        objective_type = "total_length_gain_vs_stop"
+    elif target_mode == "runtime_aligned":
+        objective_type = "total_length_runtime_aligned"
+    else:
+        objective_type = "total_length_utility"
     return {
         "artifact_type": LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
         "analysis_style": "learned_round_controller_total_length_training_examples",
-        "objective_type": "total_length_utility",
+        "objective_type": objective_type,
         "model_type": model_type,
         "feature_names": list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES),
         "summary": {
             "example_count": len(examples),
             "decision_count": len(grouped_examples),
+            "target_mode": target_mode,
+            "training_style": training_style,
             "candidate_count_histogram": dict(
                 sorted(
                     Counter(len(group) for group in grouped_examples.values()).items(),
@@ -1956,10 +2076,41 @@ def _resolve_total_length_target_value(
     raise ValueError(f"Unsupported total-length target mode: {target_mode}")
 
 
+def _resolve_total_length_oracle_example(
+    examples: Sequence[LearnedRoundControllerTotalLengthExample],
+    *,
+    target_mode: LearnedRoundControllerTotalLengthTargetMode,
+) -> LearnedRoundControllerTotalLengthExample:
+    if not examples:
+        raise ValueError("Expected at least one total-length example.")
+    return max(
+        examples,
+        key=lambda example: (
+            _resolve_total_length_target_value(example, target_mode=target_mode),
+            -example.candidate_total_length,
+        ),
+    )
+
+
+def _resolve_total_length_oracle_index(
+    examples: Sequence[LearnedRoundControllerTotalLengthExample],
+    *,
+    target_mode: LearnedRoundControllerTotalLengthTargetMode,
+) -> int:
+    oracle_example = _resolve_total_length_oracle_example(
+        examples,
+        target_mode=target_mode,
+    )
+    for index, example in enumerate(examples):
+        if example.candidate_total_length == oracle_example.candidate_total_length:
+            return index
+    raise RuntimeError("Oracle example was not found in the candidate sequence.")
+
+
 def _evaluate_total_length_selection_metrics(
     *,
     examples: list[LearnedRoundControllerTotalLengthExample],
-    predicted_utilities: list[float],
+    predicted_scores: list[float],
     target_mode: LearnedRoundControllerTotalLengthTargetMode,
 ) -> _GroupedSelectionMetrics:
     if not examples:
@@ -1975,12 +2126,12 @@ def _evaluate_total_length_selection_metrics(
     grouped_predictions: dict[str, list[tuple[LearnedRoundControllerTotalLengthExample, float]]] = (
         defaultdict(list)
     )
-    for example, predicted_utility in zip(
+    for example, predicted_score in zip(
         examples,
-        predicted_utilities,
+        predicted_scores,
         strict=False,
     ):
-        grouped_predictions[example.decision_id].append((example, predicted_utility))
+        grouped_predictions[example.decision_id].append((example, predicted_score))
 
     correct_count = 0
     policy_gains_ms: list[float] = []
@@ -1993,15 +2144,9 @@ def _evaluate_total_length_selection_metrics(
             group,
             key=lambda item: (item[1], -item[0].candidate_total_length),
         )
-        oracle_example, _ = max(
-            group,
-            key=lambda item: (
-                _resolve_total_length_target_value(
-                    item[0],
-                    target_mode=target_mode,
-                ),
-                -item[0].candidate_total_length,
-            ),
+        oracle_example = _resolve_total_length_oracle_example(
+            [item[0] for item in group],
+            target_mode=target_mode,
         )
         stop_example = next(
             item[0]
@@ -2734,6 +2879,56 @@ def _predict_regression_values(
     return [
         float(value.item()) * float(target_std) + float(target_mean) for value in outputs
     ]
+
+
+def _predict_scalar_outputs(model: nn.Module, features: torch.Tensor) -> list[float]:
+    if features.shape[0] == 0:
+        return []
+    with torch.no_grad():
+        outputs = model(features).squeeze(-1)
+    if outputs.ndim == 0:
+        outputs = outputs.unsqueeze(0)
+    return [float(value.item()) for value in outputs]
+
+
+def _compute_action_selector_group_loss(
+    *,
+    model: nn.Module,
+    feature_names: Sequence[str],
+    feature_means: Sequence[float],
+    feature_stds: Sequence[float],
+    grouped_examples: Sequence[Sequence[LearnedRoundControllerTotalLengthExample]],
+    target_mode: LearnedRoundControllerTotalLengthTargetMode,
+) -> torch.Tensor:
+    losses: list[torch.Tensor] = []
+    for examples in grouped_examples:
+        if not examples:
+            continue
+        feature_rows = [
+            [float(example.features[name]) for name in feature_names] for example in examples
+        ]
+        feature_tensor = _standardize_feature_rows(
+            feature_rows,
+            list(feature_means),
+            list(feature_stds),
+        )
+        logits = model(feature_tensor).squeeze(-1)
+        if logits.ndim == 0:
+            logits = logits.unsqueeze(0)
+        oracle_index = _resolve_total_length_oracle_index(
+            examples,
+            target_mode=target_mode,
+        )
+        target_tensor = torch.tensor([oracle_index], dtype=torch.long)
+        losses.append(
+            nn.functional.cross_entropy(
+                logits.unsqueeze(0),
+                target_tensor,
+            )
+        )
+    if not losses:
+        raise ValueError("Expected at least one non-empty action-selector training group.")
+    return torch.stack(losses).mean()
 
 
 def _select_probability_threshold(

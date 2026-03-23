@@ -121,11 +121,12 @@ class SpeculativeDecoder:
                 )
             if (
                 selection_mode == "learned_total_length"
-                and prediction_mode != "candidate_utility_ms"
+                and prediction_mode
+                not in {"candidate_utility_ms", "candidate_action_logit"}
             ):
                 raise ValueError(
                     "decode.proposal_cost_model_round_selection_mode="
-                    "'learned_total_length' requires a candidate-utility artifact."
+                    "'learned_total_length' requires a learned total-length artifact."
                 )
         if (
             self.decode_config.round_single_step_logit_gap_threshold is not None
@@ -739,8 +740,11 @@ class SpeculativeDecoder:
                 else:
                     continued_by_cost_model = (
                         round_plan.selected_total_length > len(observed_proposal_logit_gaps)
-                        and round_plan.score_improvement_ms
-                        >= self.decode_config.proposal_cost_model_margin_ms
+                        and (
+                            not self._uses_learned_total_length_margin_guardrail()
+                            or round_plan.score_improvement_ms
+                            >= self.decode_config.proposal_cost_model_margin_ms
+                        )
                     )
                 cost_model_guardrail_reason = round_plan.guardrail_reason
                 cost_model_round_selection_mode = round_plan.round_selection_mode
@@ -1535,8 +1539,7 @@ class SpeculativeDecoder:
         acceptance_context_key = self._resolve_acceptance_context_key(
             previous_round_state_label=previous_round_state_label,
         )
-        scored_candidates: list[tuple[int, float]] = []
-        stop_score_ms: float | None = None
+        candidate_feature_pairs: list[tuple[int, dict[str, float]]] = []
         for candidate_info in candidate_infos:
             feature_dict = build_learned_round_controller_total_length_feature_dict(
                 observed_proposal_logit_gaps=[float(gap) for gap in observed_proposal_logit_gaps],
@@ -1565,24 +1568,28 @@ class SpeculativeDecoder:
                 stop_candidate_baseline_score_ms=stop_candidate_baseline_score_ms,
                 stop_candidate_verify_cost_ms=stop_candidate_verify_cost_ms,
             )
-            predicted_utility_ms = artifact.predict_candidate_utility_ms(feature_dict)
-            scored_candidates.append((candidate_info.total_length, predicted_utility_ms))
-            if candidate_info.total_length == observed_count:
-                stop_score_ms = predicted_utility_ms
+            candidate_feature_pairs.append((candidate_info.total_length, feature_dict))
 
+        (
+            selected_total_length,
+            best_score_ms,
+            score_by_total_length,
+        ) = artifact.select_total_length_candidate(candidate_feature_pairs)
+        stop_score_ms = score_by_total_length.get(observed_count)
         if stop_score_ms is None:
             raise RuntimeError("Learned total-length candidates must include stop length.")
-
-        selected_total_length, best_score_ms = max(
-            scored_candidates,
-            key=lambda item: (item[1], -item[0]),
-        )
         return (
             selected_total_length,
             best_score_ms,
-            stop_score_ms,
+            float(stop_score_ms),
             acceptance_context_key,
         )
+
+    def _uses_learned_total_length_margin_guardrail(self) -> bool:
+        artifact = self._learned_round_controller_artifact
+        if artifact is None:
+            return True
+        return artifact.prediction_mode == "candidate_utility_ms"
 
     def _estimate_round_level_future_accept_probability_from_observed_gap(
         self,
@@ -1988,53 +1995,51 @@ class SpeculativeDecoder:
             for candidate_info in candidate_infos
             if candidate_info.total_length == 0
         )
-        selected_total_length, _ = max(
+        candidate_feature_pairs = [
             (
-                (
-                    candidate_info.total_length,
-                    artifact.predict_candidate_utility_ms(
-                        build_learned_round_controller_total_length_feature_dict(
-                            observed_proposal_logit_gaps=[
-                                float(gap) for gap in observed_proposal_logit_gaps
-                            ],
-                            observed_count=observed_count,
-                            proposal_length_cap=proposal_length_cap,
-                            remaining_generation_budget=remaining_generation_budget,
-                            previous_round_state_label=previous_round_state_label,
-                            observed_cumulative_accept_probabilities=list(
-                                observed_cumulative_accept_probabilities
-                            ),
-                            observed_prior_cumulative_accept_probabilities=list(
-                                observed_prior_cumulative_accept_probabilities
-                            ),
-                            quality_adjustment=quality_adjustment,
-                            stop_candidate_total_length=0,
-                            candidate_total_length=candidate_info.total_length,
-                            candidate_cumulative_accept_probabilities=(
-                                candidate_info.cumulative_accept_probabilities
-                            ),
-                            candidate_expected_emitted_tokens=(
-                                candidate_info.expected_emitted_tokens
-                            ),
-                            stop_candidate_expected_emitted_tokens=(
-                                stop_candidate_info.expected_emitted_tokens
-                            ),
-                            candidate_verify_cost_ms=candidate_info.verify_cost_ms,
-                            candidate_baseline_score_ms=(
-                                candidate_info.baseline_score_ms
-                            ),
-                            stop_candidate_baseline_score_ms=(
-                                stop_candidate_info.baseline_score_ms
-                            ),
-                            stop_candidate_verify_cost_ms=(
-                                stop_candidate_info.verify_cost_ms
-                            ),
-                        )
+                candidate_info.total_length,
+                build_learned_round_controller_total_length_feature_dict(
+                    observed_proposal_logit_gaps=[
+                        float(gap) for gap in observed_proposal_logit_gaps
+                    ],
+                    observed_count=observed_count,
+                    proposal_length_cap=proposal_length_cap,
+                    remaining_generation_budget=remaining_generation_budget,
+                    previous_round_state_label=previous_round_state_label,
+                    observed_cumulative_accept_probabilities=list(
+                        observed_cumulative_accept_probabilities
                     ),
-                )
-                for candidate_info in candidate_infos
-            ),
-            key=lambda item: (item[1], -item[0]),
+                    observed_prior_cumulative_accept_probabilities=list(
+                        observed_prior_cumulative_accept_probabilities
+                    ),
+                    quality_adjustment=quality_adjustment,
+                    stop_candidate_total_length=0,
+                    candidate_total_length=candidate_info.total_length,
+                    candidate_cumulative_accept_probabilities=(
+                        candidate_info.cumulative_accept_probabilities
+                    ),
+                    candidate_expected_emitted_tokens=(
+                        candidate_info.expected_emitted_tokens
+                    ),
+                    stop_candidate_expected_emitted_tokens=(
+                        stop_candidate_info.expected_emitted_tokens
+                    ),
+                    candidate_verify_cost_ms=candidate_info.verify_cost_ms,
+                    candidate_baseline_score_ms=(
+                        candidate_info.baseline_score_ms
+                    ),
+                    stop_candidate_baseline_score_ms=(
+                        stop_candidate_info.baseline_score_ms
+                    ),
+                    stop_candidate_verify_cost_ms=(
+                        stop_candidate_info.verify_cost_ms
+                    ),
+                ),
+            )
+            for candidate_info in candidate_infos
+        ]
+        selected_total_length, _, _ = artifact.select_total_length_candidate(
+            candidate_feature_pairs
         )
         return selected_total_length == 0
 

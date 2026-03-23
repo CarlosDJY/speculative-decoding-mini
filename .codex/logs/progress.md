@@ -218,6 +218,21 @@
 - Investigated:
   - `cudagraphs`
   - `aot_eager`
+
+## Session: 2026-03-23 Decision-Level Action Selector Refactor
+
+### Actions planned
+- Replace the current learned total-length candidate regressor with a true
+  decision-level action selector.
+- Preserve backward compatibility for existing candidate-utility artifacts while
+  adding a new decision-level prediction path.
+- Reuse the existing grouped-by-decision learned-controller dataset flow rather than
+  inventing a second disconnected pipeline.
+
+### Current status
+- Planning and design inspection started.
+- Dedicated plan file added:
+  - `.codex/plans/action_selector_controller_20260323.md`
   - `inductor`
 - Added `torch.compiler.cudagraph_mark_step_begin()` where needed.
 - Verified the current native Windows environment behavior carefully.
@@ -1645,3 +1660,53 @@
   - prompt length is not the main issue
   - the main issue is still decode-side decision quality and draft continuation
     cost
+
+## 2026-03-23: decision-level action selector implementation
+
+### Actions taken
+
+- Completed the planned refactor from learned total-length regression to a true
+  decision-level action selector.
+- Kept the existing grouped candidate dataset shape and changed the new training
+  path to:
+  - score candidate actions inside each decision
+  - train with grouped cross-entropy against the oracle total-length label
+- Added a new learned-controller artifact mode:
+  - `prediction_mode = "candidate_action_logit"`
+- Extended artifact/runtime APIs so both old and new learned total-length
+  artifacts share one inference path:
+  - `score_total_length_candidate(...)`
+  - `select_total_length_candidate(...)`
+- Updated decoder runtime so:
+  - `learned_total_length` accepts both
+    `candidate_utility_ms` and `candidate_action_logit`
+  - round-level selection and round-start `target_only` gating both route
+    through the shared candidate-selection API
+- Added one important semantic fix:
+  - `proposal_cost_model_margin_ms` now only applies to
+    `candidate_utility_ms` artifacts
+  - it is bypassed for `candidate_action_logit` artifacts because selector
+    logits are preference scores, not millisecond-valued gains
+- Added CLI / benchmarking surface for:
+  - `total_length_training_style`
+  - current public default on the fit entrypoint:
+    - `action_selector`
+
+### Validation
+
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m py_compile src/specdec/learned_controller.py src/specdec/decoder.py src/specdec/benchmarking.py src/specdec/cli.py tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py`
+  - passed
+- `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py tests/test_config_loader.py -q`
+  - `124 passed`
+
+### Outcome
+
+- The learned round controller is now aligned with the actual runtime control
+  problem:
+  - pick one action from the round's discrete candidate set
+  - rather than regress each candidate independently and take the max later
+- Backward compatibility was preserved, so existing
+  `candidate_utility_ms` artifacts remain usable while we start training and
+  evaluating the new selector artifacts.
+- A real-model smoke fit / compare still remains to be run on top of this code
+  path.

@@ -1689,8 +1689,13 @@ def test_learned_round_level_controller_can_stop_with_low_artifact_confidence(
     )
 
 
+@pytest.mark.parametrize(
+    "prediction_mode",
+    ["candidate_utility_ms", "candidate_action_logit"],
+)
 def test_learned_total_length_round_start_target_only_gate_uses_target_only_rounds(
     tmp_path,
+    prediction_mode,
 ) -> None:
     draft, target = _build_identical_batched_count_models()
     calibration_path = _write_minimal_round_acceptance_calibration(
@@ -1701,6 +1706,7 @@ def test_learned_total_length_round_start_target_only_gate_uses_target_only_roun
         tmp_path,
         name="round_start_target_only",
         candidate_total_length_weight=-1.0,
+        prediction_mode=prediction_mode,
     )
     decode_config = DecodeConfig(
         gamma=2,
@@ -1754,10 +1760,17 @@ def test_learned_total_length_round_start_target_only_gate_uses_target_only_roun
 
 
 @pytest.mark.parametrize(
-    ("artifact_name", "candidate_total_length_weight", "expected_selected_total_length"),
+    (
+        "artifact_name",
+        "candidate_total_length_weight",
+        "expected_selected_total_length",
+        "prediction_mode",
+    ),
     [
-        ("stop", -1.0, 1),
-        ("continue", 1.0, 2),
+        ("stop", -1.0, 1, "candidate_utility_ms"),
+        ("continue", 1.0, 2, "candidate_utility_ms"),
+        ("stop_selector", -1.0, 1, "candidate_action_logit"),
+        ("continue_selector", 1.0, 2, "candidate_action_logit"),
     ],
 )
 def test_learned_total_length_round_level_controller_selects_expected_total_length(
@@ -1765,6 +1778,7 @@ def test_learned_total_length_round_level_controller_selects_expected_total_leng
     artifact_name,
     candidate_total_length_weight,
     expected_selected_total_length,
+    prediction_mode,
 ) -> None:
     draft, target = _build_identical_batched_count_models()
     calibration_path = _write_minimal_round_acceptance_calibration(
@@ -1775,6 +1789,7 @@ def test_learned_total_length_round_level_controller_selects_expected_total_leng
         tmp_path,
         name=artifact_name,
         candidate_total_length_weight=candidate_total_length_weight,
+        prediction_mode=prediction_mode,
     )
     decode_config = DecodeConfig(
         gamma=2,
@@ -1899,6 +1914,53 @@ def test_learned_total_length_round_start_target_only_gate_switches_round_mode(
         len(trace.draft_token_ids) == 0
         for trace in with_gate.round_traces
         if trace.gating_reason == "learned_round_start_target_only"
+    )
+
+
+def test_learned_total_length_action_selector_ignores_ms_margin_guardrail(
+    tmp_path,
+) -> None:
+    draft, target = _build_identical_batched_count_models()
+    calibration_path = _write_minimal_round_acceptance_calibration(
+        tmp_path,
+        layer_label=draft.model_name,
+    )
+    learned_artifact_path = _write_total_length_learned_round_controller_artifact(
+        tmp_path,
+        name="continue_selector_margin",
+        candidate_total_length_weight=1.0,
+        prediction_mode="candidate_action_logit",
+    )
+    decode_config = DecodeConfig(
+        gamma=2,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_round_selection_mode="learned_total_length",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path=str(calibration_path),
+        proposal_cost_model_learned_controller_path=str(learned_artifact_path),
+        proposal_cost_model_margin_ms=1000.0,
+        max_new_tokens=4,
+        target_verify_mode="cached_batched",
+    )
+    sampling_config = SamplingConfig(strategy="greedy")
+
+    result = SpeculativeDecoder(
+        draft,
+        target,
+        decode_config=decode_config,
+        sampling_config=sampling_config,
+        seed=7,
+    ).generate([])
+
+    assert any(len(trace.draft_token_ids) == 2 for trace in result.round_traces)
+    assert any(
+        selected_total_length == 2
+        for trace in result.round_traces
+        for selected_total_length in trace.draft_token_cost_model_selected_total_lengths
+        if selected_total_length is not None
     )
 
 
@@ -2541,24 +2603,30 @@ def _write_total_length_learned_round_controller_artifact(
     name: str,
     candidate_total_length_weight: float,
     bias: float = 0.0,
+    prediction_mode: str = "candidate_utility_ms",
 ):
     weights = [0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES]
     candidate_total_length_index = LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES.index(
         "candidate_total_length"
     )
     weights[candidate_total_length_index] = candidate_total_length_weight
+    objective_type = (
+        "total_length_action_selector"
+        if prediction_mode == "candidate_action_logit"
+        else "total_length_utility"
+    )
     artifact = LearnedRoundControllerArtifact(
         artifact_type=LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
         model_type="linear",
         feature_names=list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES),
         feature_means=[0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
         feature_stds=[1.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
-        prediction_mode="candidate_utility_ms",
+        prediction_mode=prediction_mode,  # type: ignore[arg-type]
         threshold=None,
         target_mean=0.0,
         target_std=1.0,
         training_summary={
-            "objective_type": "total_length_utility",
+            "objective_type": objective_type,
         },
         weights={
             "weight": weights,

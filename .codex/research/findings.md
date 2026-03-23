@@ -218,6 +218,23 @@
 - What improved materially:
   - `target_model_calls` dropped from `32` to `17`
   - `tokens_per_target_call` increased from `2.0` to about `3.765`
+
+## 2026-03-23 Action Selector Follow-up
+- The current learned total-length controller is still a per-candidate regressor:
+  - it predicts `candidate_utility_ms`
+  - then runtime picks the candidate with the max predicted value
+- The active large-train round-start artifact uses:
+  - `prediction_mode = candidate_utility_ms`
+  - `objective_type = total_length_runtime_aligned`
+  - `target_mode = runtime_aligned`
+- That means the model is not directly trained as a discrete action selector yet.
+- The next refactor direction is to make it a true decision-level classifier over
+  actions like:
+  - `target_only`
+  - `single_step`
+  - `speculative_len_k`
+- The existing grouped-by-decision training structure in `learned_controller.py`
+  should make that transition feasible without rebuilding the dataset pipeline from scratch.
   - `hf.adapter.start_session` dropped from `17` calls / about `612.8 ms` to
     `2` calls / about `109.8 ms`
   - `decoder.advance_target_after_commit` is now effectively free in the profile
@@ -3542,3 +3559,50 @@
   - the repository should not keep this workaround in mainline form
   - the remaining live cache corruption bug likely needs a more precise root-cause
     fix than “refresh when deferred token exists”
+- 2026-03-23 action-selector audit:
+  - the current learned `learned_total_length` controller is a regressor over
+    per-candidate utility values, not a decision-level selector
+  - the existing grouped-by-decision total-length examples should be reusable
+    for a selector because every decision already contains the full candidate set
+- the smallest coherent refactor is likely:
+  - keep the same feature rows per candidate
+  - derive one action label per decision
+  - train a model that scores all candidates within the decision and selects
+      the labeled action directly
+  - runtime integration should move from "score every candidate independently"
+    toward "ask artifact for selected total length / action" to reduce semantic
+    mismatch between training and inference
+
+## 2026-03-23 Action-selector implementation result
+
+- The planned refactor is now implemented.
+- Added a new total-length training style:
+  - `training_style = "action_selector"`
+- The chosen implementation keeps the existing candidate-row representation and
+  trains a decision-level selector by:
+  - grouping candidate rows by `decision_id`
+  - scoring all candidates in the group
+  - optimizing grouped cross-entropy against the oracle best total length
+- New learned artifact mode:
+  - `prediction_mode = "candidate_action_logit"`
+- Runtime compatibility is preserved:
+  - old `candidate_utility_ms` artifacts still work
+  - both artifact styles now flow through:
+    - `score_total_length_candidate(...)`
+    - `select_total_length_candidate(...)`
+- Important semantic fix:
+  - `proposal_cost_model_margin_ms` only makes sense for utility-valued
+    `candidate_utility_ms` artifacts
+  - it is now bypassed for `candidate_action_logit` artifacts because selector
+    logits are relative preferences, not millisecond gains
+- Added tests for:
+  - action-selector fit / save / load
+  - round-level runtime selection with `candidate_action_logit`
+  - round-start `target_only` gating with `candidate_action_logit`
+  - fit-config plumbing of `total_length_training_style`
+- Validation:
+  - `C:\\Users\\1\\.conda\\envs\\specdec\\python.exe -m pytest tests/test_learned_controller.py tests/test_decoder_greedy.py tests/test_benchmarking.py tests/test_config_loader.py -q`
+    - `124 passed`
+- Follow-up still pending:
+  - train a real-model selector artifact
+  - run at least one maintained compare/smoke on the new path

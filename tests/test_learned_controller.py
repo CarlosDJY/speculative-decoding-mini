@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -449,3 +450,126 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
     loaded = LearnedRoundControllerArtifact.load(artifact_path)
     predicted_value = loaded.predict_candidate_utility_ms(stop_example.features)
     assert isinstance(predicted_value, float)
+
+
+def test_fit_total_length_round_controller_action_selector_returns_selector_artifact(
+    tmp_path,
+) -> None:
+    builder = GapAcceptanceCalibrationBuilder(
+        gap_bin_width=1.0,
+        max_gap=8.0,
+        smoothing_alpha=1.0,
+        min_bin_samples=1,
+        min_step_samples=1,
+    )
+    for _ in range(4):
+        builder.add_example(
+            gap=2.0,
+            accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=1,
+        )
+        builder.add_example(
+            gap=2.0,
+            accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            step_index=2,
+        )
+        builder.add_next_step_example(
+            observed_gap=2.0,
+            next_step_accepted=True,
+            layer_variant_label="base",
+            previous_round_state_label="start",
+            observed_step_index=1,
+        )
+    acceptance_model = builder.build_model()
+
+    result = GenerationResult(
+        prompt_token_ids=[1],
+        generated_token_ids=[2, 3, 4],
+        full_token_ids=[1, 2, 3, 4],
+        text="demo",
+        round_traces=[
+            RoundTrace(
+                round_index=0,
+                draft_token_ids=[2, 3],
+                draft_token_probabilities=[1.0, 1.0],
+                draft_token_logit_gaps=[2.0, 1.8],
+                accepted_token_ids=[2, 3],
+                extra_token_id=4,
+                round_mode="speculative",
+                proposal_round_state="start",
+            )
+        ],
+        metrics=DecodingMetrics(
+            draft_model_calls=2,
+            target_model_calls=2,
+            drafted_tokens=2,
+            accepted_tokens=2,
+            corrected_tokens=0,
+            extra_target_tokens=1,
+            emitted_tokens=3,
+            stopped_by_eos=False,
+        ),
+    )
+    decode_config = DecodeConfig(
+        gamma=2,
+        max_new_tokens=8,
+        proposal_cost_model_controller=True,
+        proposal_cost_model_mode="round",
+        proposal_cost_model_draft_append_ms=1.0,
+        proposal_cost_model_future_token_value_ms=10.0,
+        proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
+        proposal_cost_model_acceptance_calibration_path="unused.json",
+    )
+
+    base_examples = build_learned_round_controller_total_length_examples(
+        results=[result],
+        decode_config=decode_config,
+        eos_token_id=None,
+        acceptance_calibration_model=acceptance_model,
+        draft_layer_variant_label="base",
+    )
+    train_examples = [
+        replace(example, decision_id=f"{example.decision_id}_copy_{copy_index}")
+        for copy_index in range(8)
+        for example in base_examples
+    ]
+
+    artifact = fit_learned_round_controller_total_length(
+        examples=train_examples,
+        model_type="linear",
+        target_mode="gain_vs_stop",
+        training_style="action_selector",
+        epochs=40,
+        learning_rate=0.1,
+        validation_fraction=0.25,
+    )
+
+    assert artifact.artifact_type == LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE
+    assert artifact.feature_names == LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES
+    assert artifact.prediction_mode == "candidate_action_logit"
+    assert artifact.threshold is None
+    assert artifact.training_summary["objective_type"] == "total_length_action_selector"
+    assert artifact.training_summary["target_mode"] == "gain_vs_stop"
+    assert artifact.training_summary["training_style"] == "action_selector"
+
+    artifact_path = tmp_path / "action_selector_total_length_artifact.json"
+    artifact.save(artifact_path)
+    loaded = LearnedRoundControllerArtifact.load(artifact_path)
+    payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+
+    assert payload["artifact_type"] == LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE
+    predicted_logit = loaded.predict_candidate_action_logit(base_examples[0].features)
+    assert isinstance(predicted_logit, float)
+
+    selected_total_length, _, score_by_total_length = loaded.select_total_length_candidate(
+        [
+            (example.candidate_total_length, example.features)
+            for example in base_examples
+        ]
+    )
+    assert selected_total_length == 2
+    assert set(score_by_total_length) == {1, 2}

@@ -1252,6 +1252,15 @@ def fit_learned_round_controller_config(
             )
         ),
     ] = "gain_vs_stop",
+    total_length_training_style: Annotated[
+        str,
+        typer.Option(
+            help=(
+                "Training style used only for learned_total_length fitting: "
+                "regression or action_selector."
+            )
+        ),
+    ] = "action_selector",
     hidden_dim: Annotated[
         int,
         typer.Option(help="Hidden width used only for the mlp controller."),
@@ -1290,6 +1299,9 @@ def fit_learned_round_controller_config(
         repeat_runs=repeat_runs,
         model_type=model_type,  # type: ignore[arg-type]
         total_length_target_mode=total_length_target_mode,  # type: ignore[arg-type]
+        total_length_training_style=(  # type: ignore[arg-type]
+            total_length_training_style
+        ),
         hidden_dim=hidden_dim,
         epochs=epochs,
         learning_rate=learning_rate,
@@ -1307,6 +1319,11 @@ def fit_learned_round_controller_config(
         summary.add_row(
             "Target Mode",
             str(payload["config"]["total_length_target_mode"]),
+        )
+    if payload["config"].get("total_length_training_style") is not None:
+        summary.add_row(
+            "Training Style",
+            str(payload["config"]["total_length_training_style"]),
         )
     summary.add_row("Prompt Count", str(payload["prompt_count"]))
     summary.add_row(
