@@ -1601,3 +1601,47 @@
   - it does not fix:
     - correction-row live drift on `prompt_3`
     - fresh cached-batched verify mismatch on `prompt_10`
+
+## 2026-03-23: compiled/static large prompt-set benchmark and analysis
+
+### Actions taken
+
+- Added a larger compiled/static evaluation prompt file:
+  - `.codex/prompts/compiled_static_eval_prompts_20260323_large.txt`
+- Re-ran the maintained compiled/static prompt-set compare on:
+  - heuristic
+  - `quality_aware_best_total`
+- Wrote a dedicated analysis note:
+  - `.codex/research/compiled_static_large_prompt_set_analysis_20260323.md`
+
+### Artifact
+
+- `outputs/analysis/proposal_policy_prompt_set_compare_20260323_large_compiled_static/benchmark_proposal_policy_prompt_set_compare_20260323_112916_291472.json`
+
+### Main read-back
+
+- target-only:
+  - `1.724624 s`
+- compiled/static heuristic:
+  - `1.966655 s`
+  - exact correctness:
+    - `17 / 24`
+- compiled/static `quality_aware_best_total`:
+  - `1.958420 s`
+  - exact correctness:
+    - `14 / 24`
+
+### Main interpretation
+
+- The controller still beats compiled/static heuristic, but only very narrowly:
+  - about `8.23 ms`
+- Target-only still dominates the larger prompt set:
+  - it wins `21 / 24` prompts
+- Prompt-level shape is now clearer:
+  - controller faster on `11 / 24`
+  - controller slower on `13 / 24`
+  - median prompt-level delta is slightly positive for the controller
+- The larger set strengthens the runtime diagnosis:
+  - prompt length is not the main issue
+  - the main issue is still decode-side decision quality and draft continuation
+    cost

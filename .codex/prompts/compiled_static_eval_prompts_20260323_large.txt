@@ -1,0 +1,24 @@
+Speculative decoding is
+The history of machine learning shows that
+In a production Python service, the most important reliability practice is
+When designing a runtime system, one useful mental model is
+The capital of France is
+A concise explanation of gradient descent is
+To optimize GPU inference, engineers often need to
+The main tradeoff in caching is
+An effective software engineering workflow usually includes
+In natural language processing, tokenization matters because
+When debugging a distributed system, a reliable first step is
+A good benchmark should control for
+The purpose of a KV cache in transformer decoding is
+If a controller makes decisions using noisy measurements, it should
+In CUDA programming, throughput often depends on
+A maintainable research codebase usually separates
+The difference between latency and throughput is
+During model serving, memory pressure can increase when
+One reason speculative decoding can lose wall-clock time is
+To compare two inference strategies fairly, we should
+An acceptance-rate metric by itself can be misleading because
+A practical way to reduce benchmark noise is
+In a greedy decoding path, correctness requires that
+A runtime optimization is only valuable if
