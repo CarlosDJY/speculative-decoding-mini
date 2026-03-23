@@ -38,6 +38,7 @@ from .config import (
     load_transformers_run_config,
 )
 from .decoder import SpeculativeDecoder
+from .learned_controller import LEARNED_ROUND_CONTROLLER_HYBRID_REGRET_WEIGHT_DEFAULT
 from .probing import (
     probe_transformers_cache_alignment,
     probe_transformers_decode_runtime,
@@ -1257,10 +1258,20 @@ def fit_learned_round_controller_config(
         typer.Option(
             help=(
                 "Training style used only for learned_total_length fitting: "
-                "regression, action_selector, or action_selector_cost_sensitive."
+                "regression, action_selector, action_selector_cost_sensitive, "
+                "or action_selector_hybrid."
             )
         ),
     ] = "action_selector",
+    total_length_selector_regret_weight: Annotated[
+        float,
+        typer.Option(
+            help=(
+                "Expected-regret regularizer weight used by the "
+                "action_selector_hybrid training style."
+            )
+        ),
+    ] = LEARNED_ROUND_CONTROLLER_HYBRID_REGRET_WEIGHT_DEFAULT,
     hidden_dim: Annotated[
         int,
         typer.Option(help="Hidden width used only for the mlp controller."),
@@ -1302,6 +1313,7 @@ def fit_learned_round_controller_config(
         total_length_training_style=(  # type: ignore[arg-type]
             total_length_training_style
         ),
+        total_length_selector_regret_weight=total_length_selector_regret_weight,
         hidden_dim=hidden_dim,
         epochs=epochs,
         learning_rate=learning_rate,
@@ -1324,6 +1336,11 @@ def fit_learned_round_controller_config(
         summary.add_row(
             "Training Style",
             str(payload["config"]["total_length_training_style"]),
+        )
+    if training_summary.get("selector_regret_weight") is not None:
+        summary.add_row(
+            "Selector Regret Weight",
+            str(training_summary["selector_regret_weight"]),
         )
     summary.add_row("Prompt Count", str(payload["prompt_count"]))
     summary.add_row(

@@ -479,17 +479,30 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
 
 
 @pytest.mark.parametrize(
-    ("training_style", "expected_objective_type", "expected_selector_loss_type"),
+    (
+        "training_style",
+        "expected_objective_type",
+        "expected_selector_loss_type",
+        "expected_selector_regret_weight",
+    ),
     [
         (
             "action_selector",
             "total_length_action_selector",
             "cross_entropy",
+            None,
         ),
         (
             "action_selector_cost_sensitive",
             "total_length_action_selector_cost_sensitive",
             "expected_regret",
+            None,
+        ),
+        (
+            "action_selector_hybrid",
+            "total_length_action_selector_hybrid",
+            "cross_entropy_plus_expected_regret",
+            0.2,
         ),
     ],
 )
@@ -498,6 +511,7 @@ def test_fit_total_length_round_controller_action_selector_returns_selector_arti
     training_style: str,
     expected_objective_type: str,
     expected_selector_loss_type: str,
+    expected_selector_regret_weight: float | None,
 ) -> None:
     builder = GapAcceptanceCalibrationBuilder(
         gap_bin_width=1.0,
@@ -587,6 +601,7 @@ def test_fit_total_length_round_controller_action_selector_returns_selector_arti
         model_type="linear",
         target_mode="gain_vs_stop",
         training_style=training_style,
+        selector_regret_weight=0.2,
         epochs=40,
         learning_rate=0.1,
         validation_fraction=0.25,
@@ -600,6 +615,10 @@ def test_fit_total_length_round_controller_action_selector_returns_selector_arti
     assert artifact.training_summary["target_mode"] == "gain_vs_stop"
     assert artifact.training_summary["training_style"] == training_style
     assert artifact.training_summary["selector_loss_type"] == expected_selector_loss_type
+    assert (
+        artifact.training_summary["selector_regret_weight"]
+        == expected_selector_regret_weight
+    )
 
     artifact_path = tmp_path / f"{training_style}_total_length_artifact.json"
     artifact.save(artifact_path)

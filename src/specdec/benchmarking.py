@@ -28,6 +28,7 @@ from .autoregressive import (
 from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
 from .learned_controller import (
+    LEARNED_ROUND_CONTROLLER_HYBRID_REGRET_WEIGHT_DEFAULT,
     LearnedRoundControllerModelType,
     LearnedRoundControllerTotalLengthTargetMode,
     LearnedRoundControllerTotalLengthTrainingStyle,
@@ -2189,6 +2190,9 @@ def fit_transformers_learned_round_controller_config(
     total_length_training_style: LearnedRoundControllerTotalLengthTrainingStyle = (
         "action_selector"
     ),
+    total_length_selector_regret_weight: float = (
+        LEARNED_ROUND_CONTROLLER_HYBRID_REGRET_WEIGHT_DEFAULT
+    ),
     hidden_dim: int = 8,
     epochs: int = 200,
     learning_rate: float = 0.05,
@@ -2322,6 +2326,7 @@ def fit_transformers_learned_round_controller_config(
             model_type=model_type,
             target_mode=total_length_target_mode,
             training_style=total_length_training_style,
+            selector_regret_weight=total_length_selector_regret_weight,
             hidden_dim=hidden_dim,
             seed=config.seed,
             epochs=epochs,
@@ -2351,6 +2356,7 @@ def fit_transformers_learned_round_controller_config(
             model_type=model_type,
             target_mode=total_length_target_mode,
             training_style=total_length_training_style,
+            selector_regret_weight=total_length_selector_regret_weight,
         )
     else:
         dataset_payload = build_learned_round_controller_dataset_payload(
@@ -2389,6 +2395,11 @@ def fit_transformers_learned_round_controller_config(
             ),
             "total_length_training_style": (
                 total_length_training_style
+                if round_selection_mode == "learned_total_length"
+                else None
+            ),
+            "total_length_selector_regret_weight": (
+                total_length_selector_regret_weight
                 if round_selection_mode == "learned_total_length"
                 else None
             ),

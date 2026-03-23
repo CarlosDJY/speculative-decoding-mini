@@ -407,17 +407,30 @@ def test_build_logit_gap_compare_variant_decode_configs_accepts_overrides() -> N
 
 
 @pytest.mark.parametrize(
-    ("training_style", "expected_objective_type", "expected_selector_loss_type"),
+    (
+        "training_style",
+        "expected_objective_type",
+        "expected_selector_loss_type",
+        "expected_selector_regret_weight",
+    ),
     [
         (
             "action_selector",
             "total_length_action_selector",
             "cross_entropy",
+            None,
         ),
         (
             "action_selector_cost_sensitive",
             "total_length_action_selector_cost_sensitive",
             "expected_regret",
+            None,
+        ),
+        (
+            "action_selector_hybrid",
+            "total_length_action_selector_hybrid",
+            "cross_entropy_plus_expected_regret",
+            0.2,
         ),
     ],
 )
@@ -427,6 +440,7 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
     training_style: str,
     expected_objective_type: str,
     expected_selector_loss_type: str,
+    expected_selector_regret_weight: float | None,
 ) -> None:
     import specdec.benchmarking as benchmarking
 
@@ -537,6 +551,7 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
 
     def fake_fit_total_length(**kwargs):
         captured["training_style"] = kwargs["training_style"]
+        captured["selector_regret_weight"] = kwargs["selector_regret_weight"]
         return LearnedRoundControllerArtifact(
             artifact_type=LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
             model_type="linear",
@@ -551,6 +566,7 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
                 "objective_type": expected_objective_type,
                 "training_style": training_style,
                 "selector_loss_type": expected_selector_loss_type,
+                "selector_regret_weight": expected_selector_regret_weight,
             },
             weights={
                 "weight": [0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
@@ -577,13 +593,20 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
         repeat_runs=1,
         total_length_target_mode="runtime_aligned",
         total_length_training_style=training_style,
+        total_length_selector_regret_weight=0.2,
         output_dir=tmp_path,
     )
 
     assert captured["training_style"] == training_style
+    assert captured["selector_regret_weight"] == 0.2
     assert payload["config"]["total_length_training_style"] == training_style
+    assert payload["config"]["total_length_selector_regret_weight"] == 0.2
     assert payload["training_summary"]["objective_type"] == expected_objective_type
     assert payload["training_summary"]["selector_loss_type"] == expected_selector_loss_type
+    assert (
+        payload["training_summary"]["selector_regret_weight"]
+        == expected_selector_regret_weight
+    )
     assert output_path == tmp_path / "learned_round_controller_fit.json"
     assert artifact_path == tmp_path / "learned_round_controller_artifact.json"
 
