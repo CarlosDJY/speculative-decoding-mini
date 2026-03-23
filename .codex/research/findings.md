@@ -3913,3 +3913,66 @@
 - Stable lesson from the rerun:
   - the earlier negative conclusion was not a one-off noisy run
   - a lighter regret weight does not fix the stop-dominated supervision
+
+## 2026-03-24 No Round-Start Target-Only Gate Follow-up
+
+- Tested the user's hypothesis by disabling only:
+  - `proposal_cost_model_round_start_target_only_gate`
+- New maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_large_train_no_round_start_gate_20260324.yaml`
+- New fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_no_round_start_gate_20260324/learned_round_controller_artifact_20260324_013159_246927.json`
+- New compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_no_round_start_target_only_gate/benchmark_proposal_policy_prompt_set_compare_20260324_014922_148542.json`
+
+### Important clarification
+
+- The main `learned_total_length` selector does not include `target_only = 0`.
+- The explicit `target_only` candidate only appears in the
+  `round_start_target_only_gate` branch.
+- So this experiment removes the extra round-start abstain path, not the main
+  stop-vs-continue candidate at `observed_count`.
+
+### Key fit read-back
+
+- `validation_selection_accuracy = 0.692771`
+- `validation_policy_gain_ms = 0.419780`
+- `validation_regret_ms = 7.424613`
+
+### Key dataset diagnosis
+
+- The no-gate training set is close to balanced:
+  - `best_total_length_histogram = {1: 669, 2: 662}`
+- This is much healthier than the stop-dominated lines we were worried about.
+
+### Aggregate compare result
+
+- `target_only = 1.649 s`
+- `runtime_aligned_action_selector_no_target_only_gate = 1.964 s`
+- `runtime_aligned_action_selector_gate_on = 2.017 s`
+- `best_total_quality = 2.018 s`
+- `heuristic = 2.025 s`
+
+### Aggregate call pattern
+
+- gate-on maintained selector:
+  - `39` target calls
+  - `47` draft calls
+  - `63.83%` acceptance
+- no-target-only-gate selector:
+  - `37` target calls
+  - `48` draft calls
+  - `66.67%` acceptance
+
+### Correctness against `exact_full_forward`
+
+- gate-on maintained selector:
+  - `15 / 24`
+- no-target-only-gate selector:
+  - `16 / 24`
+
+### Stable conclusion
+
+- Disabling the extra round-start `target_only` gate is a real improvement.
+- It gives the current best maintained learned-selector line.
+- The remaining optimization work should now build on this no-gate baseline.

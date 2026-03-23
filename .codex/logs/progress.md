@@ -2053,3 +2053,59 @@
 - The earlier hybrid negative result reproduced on the current workspace.
 - Small regret-weight sweeps are lower value than fixing the stop-dominated
   supervision distribution.
+
+## 2026-03-24: no round-start target-only gate follow-up
+
+### Actions taken
+
+- Created a maintained learned-selector config with:
+  - `proposal_cost_model_round_start_target_only_gate = false`
+- Refit the maintained `runtime_aligned + action_selector` controller on the
+  large training prompt set.
+- Ran a shared-process prompt-set compare against:
+  - heuristic
+  - maintained gate-on learned selector
+  - `best_total_quality`
+  - new no-target-only-gate selector
+
+### Key artifacts
+
+- maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_large_train_no_round_start_gate_20260324.yaml`
+- fit report:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_no_round_start_gate_20260324/learned_round_controller_fit_20260324_013159_246927.json`
+- compare report:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_no_round_start_target_only_gate/benchmark_proposal_policy_prompt_set_compare_20260324_014922_148542.json`
+- detailed write-up:
+  - `.codex/research/no_round_start_target_only_gate_followup_20260324.md`
+
+### Outcome
+
+- The no-gate learned selector is now the best maintained speculative variant:
+  - `runtime_aligned_action_selector_no_target_only_gate = 1.964 s`
+  - `runtime_aligned_action_selector_gate_on = 2.017 s`
+  - `best_total_quality = 2.018 s`
+  - `heuristic = 2.025 s`
+- It also improved the call pattern:
+  - gate-on:
+    - `39` target calls
+    - `47` draft calls
+  - no-gate:
+    - `37` target calls
+    - `48` draft calls
+- Correctness also improved slightly:
+  - `15 / 24 -> 16 / 24`
+
+### Most important diagnosis
+
+- The useful intervention was not removing `target_only` from the main selector
+  candidate list.
+- The useful intervention was removing the extra round-start abstain path created
+  by `proposal_cost_model_round_start_target_only_gate`.
+- The resulting no-gate training set is nearly balanced:
+  - `best_total_length_histogram = {1: 669, 2: 662}`
+
+### Stable conclusion
+
+- The no-round-start-target-only-gate selector should be the new maintained
+  learned baseline for subsequent optimization.
