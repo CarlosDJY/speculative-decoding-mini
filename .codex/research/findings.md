@@ -3810,3 +3810,72 @@
 - The likely next move is a hybrid objective:
   - keep grouped cross-entropy as an anchor
   - add a smaller regret-aware regularizer
+
+## 2026-03-24 Hybrid Action-Selector Follow-up
+
+- Added a new learned total-length training style:
+  - `action_selector_hybrid`
+- Loss design:
+  - grouped action-selection cross-entropy
+  - plus `selector_regret_weight * expected_regret`
+- Default regret weight wired through CLI / benchmarking / artifact metadata:
+  - `0.05`
+
+### Validation
+
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest tests/test_learned_controller.py tests/test_benchmarking.py -q`
+  - `40 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+  - `179 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+  - passed
+
+### `runtime_aligned + action_selector_hybrid(weight=0.05)`
+
+- Fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004455_842194.json`
+- Fit read-back:
+  - `validation_selection_accuracy = 1.0`
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 0.0`
+- Maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_hybrid_regret_0_05_large_train_round_start_gate_20260324.yaml`
+- Prompt-set compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_runtime_aligned_hybrid_0_05/benchmark_proposal_policy_prompt_set_compare_20260324_010451_520871.json`
+- Aggregate result:
+  - `target_only = 2.320 s`
+  - `runtime_aligned_action_selector = 3.069 s`
+  - `runtime_aligned_action_selector_hybrid_0_05 = 3.070 s`
+  - `heuristic = 3.078 s`
+  - `best_total_quality = 3.102 s`
+- Aggregate call pattern:
+  - `runtime_aligned_action_selector`
+    - `41` target calls
+    - `44` draft calls
+  - `runtime_aligned_action_selector_hybrid_0_05`
+    - `46` target calls
+    - `37` draft calls
+- Correctness against `exact_full_forward`:
+  - `runtime_aligned_action_selector`
+    - `15 / 24`
+  - `runtime_aligned_action_selector_hybrid_0_05`
+    - `13 / 24`
+
+### Key diagnosis
+
+- The runtime-aligned training set is almost completely stop-dominated:
+  - `best_total_length_histogram = {1: 1328, 2: 3}`
+- That means the hybrid objective still sees almost no positive supervision for
+  speculative continuation.
+- The regret regularizer therefore reinforces the conservative solution instead
+  of fixing it.
+
+### Stable conclusion
+
+- `action_selector_hybrid(weight=0.05)` does not improve the maintained line.
+- The next higher-value step is not a tiny weight sweep.
+- The next higher-value step is to fix the supervision / action-distribution
+  problem:
+  - rebalanced labels
+  - cost-aware class weighting
+  - richer action sets

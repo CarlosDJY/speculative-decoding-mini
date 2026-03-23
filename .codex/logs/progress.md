@@ -1936,3 +1936,70 @@
   - pure expected-regret is not enough
   - the next controller iteration should be hybrid rather than replacing grouped
     cross-entropy outright
+
+## 2026-03-24: hybrid action-selector follow-up
+
+### Actions taken
+
+- Added a new learned total-length training style:
+  - `action_selector_hybrid`
+- Implemented:
+  - `cross_entropy + selector_regret_weight * expected_regret`
+- Threaded the new weight parameter through:
+  - `src/specdec/learned_controller.py`
+  - `src/specdec/benchmarking.py`
+  - `src/specdec/cli.py`
+- Added regression coverage in:
+  - `tests/test_learned_controller.py`
+  - `tests/test_benchmarking.py`
+- Trained and benchmarked one maintained real-model variant:
+  - `runtime_aligned + action_selector_hybrid(weight=0.05)`
+
+### Validation
+
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest tests/test_learned_controller.py tests/test_benchmarking.py -q`
+  - `40 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+  - `179 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+  - passed
+
+### Key artifacts
+
+- fit report:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_fit_20260324_004455_842194.json`
+- learned artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_hybrid_20260324/learned_round_controller_artifact_20260324_004455_842194.json`
+- maintained config:
+  - `.codex/configs/smollm2_static_draft_cudagraphs_round_controller_learned_total_length_action_selector_runtime_aligned_hybrid_regret_0_05_large_train_round_start_gate_20260324.yaml`
+- compare report:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260324_runtime_aligned_hybrid_0_05/benchmark_proposal_policy_prompt_set_compare_20260324_010451_520871.json`
+- detailed write-up:
+  - `.codex/research/hybrid_action_selector_followup_20260324.md`
+
+### Outcome
+
+- Fit summary looked "perfect" but non-useful:
+  - `validation_selection_accuracy = 1.0`
+  - `validation_policy_gain_ms = 0.0`
+- Real-model compare showed no material improvement:
+  - `runtime_aligned_action_selector = 3.069 s`
+  - `runtime_aligned_action_selector_hybrid_0_05 = 3.070 s`
+  - `heuristic = 3.078 s`
+- The hybrid controller traded:
+  - fewer draft calls
+    - `44 -> 37`
+  - for more target calls
+    - `41 -> 46`
+- Correctness also regressed:
+  - `15 / 24 -> 13 / 24`
+
+### Most important diagnosis
+
+- The runtime-aligned binary action dataset is extremely imbalanced:
+  - `best_total_length_histogram = {1: 1328, 2: 3}`
+- Because almost every decision is labeled stop / target-only, the hybrid loss
+  still collapses toward the conservative policy.
+- Next higher-value follow-up:
+  - fix label imbalance / action richness first
+  - not just sweep `selector_regret_weight`

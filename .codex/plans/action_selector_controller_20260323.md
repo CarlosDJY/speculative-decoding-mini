@@ -180,3 +180,17 @@ with a true decision-level action selector over discrete round actions such as:
 - Next direction:
   - hybrid objective
   - not pure expected-regret by itself
+
+## Hybrid Follow-up Status
+
+- Implemented:
+  - `training_style = action_selector_hybrid`
+- Result on maintained `runtime_aligned` line:
+  - no material wall-clock improvement over the existing
+    `runtime_aligned_action_selector`
+- Most important new diagnosis:
+  - the runtime-aligned two-action dataset is almost entirely stop-dominated
+  - `best_total_length_histogram = {1: 1328, 2: 3}`
+- Updated next step:
+  - fix supervision / class imbalance / richer action set
+  - do not spend the next iteration only sweeping small hybrid weights
