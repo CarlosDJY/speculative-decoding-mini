@@ -25,11 +25,11 @@ from specdec.benchmarking import (
     _validate_proposal_policy_compare_configs,
     benchmark_transformers_draft_layer_sweep_config,
     benchmark_transformers_logit_gap_compare_config,
-    fit_transformers_learned_round_controller_config,
     benchmark_transformers_proposal_policy_compare_configs,
     benchmark_transformers_proposal_policy_joint_search_configs,
     benchmark_transformers_proposal_policy_prompt_set_compare_configs,
     benchmark_transformers_round_gating_compare_config,
+    fit_transformers_learned_round_controller_config,
 )
 from specdec.config import DecodeConfig, HFModelConfig, SamplingConfig, TransformersRunConfig
 from specdec.learned_controller import (
@@ -475,6 +475,9 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
         candidate_realized_verify_runtime_ms=2.0,
         candidate_realized_runtime_aligned_ms=2.0,
         candidate_realized_runtime_aligned_gain_vs_stop_ms=1.0,
+        candidate_realized_target_only_baseline_ms=6.0,
+        candidate_realized_wall_clock_runtime_ms=3.0,
+        candidate_realized_wall_clock_gain_vs_target_only_ms=3.0,
         candidate_baseline_score_ms=4.0,
         candidate_baseline_gain_vs_stop_ms=2.0,
         candidate_verify_cost_ms=2.0,
@@ -563,6 +566,189 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
     assert payload["training_summary"]["objective_type"] == "total_length_action_selector"
     assert output_path == tmp_path / "learned_round_controller_fit.json"
     assert artifact_path == tmp_path / "learned_round_controller_artifact.json"
+
+
+def test_fit_transformers_learned_round_controller_uses_measured_target_only_step(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    import specdec.benchmarking as benchmarking
+
+    config = TransformersRunConfig(
+        runtime="transformers",
+        draft_model=HFModelConfig(model_name="draft"),
+        target_model=HFModelConfig(model_name="target"),
+        decode=DecodeConfig(
+            gamma=2,
+            proposal_cost_model_controller=True,
+            proposal_cost_model_mode="round",
+            proposal_cost_model_round_selection_mode="learned_total_length",
+            proposal_cost_model_draft_append_ms=27.4,
+            proposal_cost_model_future_token_value_ms=50.9,
+            proposal_cost_model_target_verify_ms_by_proposal_length=[18.4, 24.0],
+            proposal_cost_model_acceptance_calibration_path="outputs/analysis/demo.json",
+            proposal_cost_model_learned_controller_path="outputs/analysis/artifact.json",
+            max_new_tokens=16,
+            target_verify_mode="cached_batched",
+        ),
+        sampling=SamplingConfig(strategy="greedy", temperature=1.0),
+        prompt="Runtime prompt",
+        seed=7,
+    )
+
+    class FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self.model_name = name
+            self.eos_token_id = None
+
+        def encode(self, text: str) -> list[int]:
+            return [1, len(text)]
+
+    class FakeDecoder:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def generate(
+            self,
+            prompt_ids,
+            *,
+            collect_traces=True,
+            collect_greedy_proposal_logit_gaps=True,
+            collect_controller_training_timings=False,
+        ):
+            return _make_generation_result([5, 6, 7])
+
+    sample_example = LearnedRoundControllerTotalLengthExample(
+        decision_id="decision-1",
+        observed_count=1,
+        proposal_length_cap=2,
+        remaining_generation_budget=16,
+        previous_round_state_label="start",
+        prefix_logit_gaps=[2.0],
+        observed_cumulative_accept_probabilities=[0.9],
+        observed_prior_cumulative_accept_probabilities=[0.8],
+        observed_marginal_accept_probabilities=[0.9],
+        quality_adjustment=0.0,
+        stop_candidate_total_length=1,
+        candidate_total_length=2,
+        candidate_realized_utility_ms=5.0,
+        candidate_realized_gain_vs_stop_ms=3.0,
+        candidate_realized_future_draft_runtime_ms=1.0,
+        candidate_realized_verify_runtime_ms=2.0,
+        candidate_realized_runtime_aligned_ms=2.0,
+        candidate_realized_runtime_aligned_gain_vs_stop_ms=1.0,
+        candidate_realized_target_only_baseline_ms=6.0,
+        candidate_realized_wall_clock_runtime_ms=3.0,
+        candidate_realized_wall_clock_gain_vs_target_only_ms=3.0,
+        candidate_baseline_score_ms=4.0,
+        candidate_baseline_gain_vs_stop_ms=2.0,
+        candidate_verify_cost_ms=2.0,
+        candidate_expected_emitted_tokens=2.0,
+        best_total_length_label=2,
+        candidate_is_best_label=True,
+        accepted_count_full=2,
+        proposed_count_full=2,
+        features={
+            name: (2.0 if name == "candidate_total_length" else 0.0)
+            for name in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES
+        },
+    )
+
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        benchmarking.HFModelAdapter,
+        "from_pretrained",
+        classmethod(lambda cls, model_config: FakeAdapter(model_config.model_name)),
+    )
+    monkeypatch.setattr(benchmarking, "SpeculativeDecoder", FakeDecoder)
+    monkeypatch.setattr(benchmarking, "_release_models", lambda *args: None)
+    monkeypatch.setattr(
+        benchmarking,
+        "resolve_draft_layer_variant_label",
+        lambda draft: "base",
+    )
+    monkeypatch.setattr(
+        benchmarking.GapAcceptanceCalibrationModel,
+        "load",
+        classmethod(lambda cls, path: object()),
+    )
+    monkeypatch.setattr(
+        benchmarking,
+        "_estimate_target_only_step_ms_from_prompt_set",
+        lambda **kwargs: (
+            17.5,
+            {
+                "estimated_target_only_step_ms": 17.5,
+                "aggregate_wall_time_ms": 35.0,
+                "aggregate_generated_tokens": 2,
+                "prompt_runs": {},
+            },
+        ),
+    )
+
+    def fake_build_examples(**kwargs):
+        captured["target_only_step_ms"] = kwargs[
+            "decode_config"
+        ].proposal_cost_model_target_only_step_ms
+        return [sample_example]
+
+    monkeypatch.setattr(
+        benchmarking,
+        "build_learned_round_controller_total_length_examples",
+        fake_build_examples,
+    )
+
+    def fake_fit_total_length(**kwargs):
+        captured["target_mode"] = kwargs["target_mode"]
+        return LearnedRoundControllerArtifact(
+            artifact_type=LEARNED_ROUND_CONTROLLER_ARTIFACT_TYPE,
+            model_type="linear",
+            feature_names=list(LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES),
+            feature_means=[0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
+            feature_stds=[1.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
+            prediction_mode="candidate_utility_ms",
+            threshold=None,
+            target_mean=0.0,
+            target_std=1.0,
+            training_summary={
+                "objective_type": "total_length_wall_clock_aligned",
+                "target_mode": "wall_clock_aligned",
+            },
+            weights={
+                "weight": [0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
+                "bias": 0.0,
+            },
+        )
+
+    monkeypatch.setattr(
+        benchmarking,
+        "fit_learned_round_controller_total_length",
+        fake_fit_total_length,
+    )
+    monkeypatch.setattr(
+        benchmarking,
+        "_build_unique_json_output_path",
+        lambda *, output_dir, filename_prefix, timestamp_text: (
+            tmp_path / f"{filename_prefix}.json"
+        ),
+    )
+
+    payload, _, _ = fit_transformers_learned_round_controller_config(
+        config,
+        warmup_runs=0,
+        repeat_runs=1,
+        total_length_target_mode="wall_clock_aligned",
+        output_dir=tmp_path,
+    )
+
+    assert captured["target_only_step_ms"] == 17.5
+    assert captured["target_mode"] == "wall_clock_aligned"
+    assert payload["config"]["total_length_target_mode"] == "wall_clock_aligned"
+    assert payload["config"]["collect_controller_training_timings"] is True
+    assert payload["target_only_step_measurement"]["estimated_target_only_step_ms"] == 17.5
+    assert payload["collection_summary"]["target_only_step_ms_for_fit"] == 17.5
+    assert payload["collection_summary"]["target_only_step_ms_source"] == "measured_prompt_set"
 
 
 def test_build_comparison_against_target_only_matches_existing_formula() -> None:

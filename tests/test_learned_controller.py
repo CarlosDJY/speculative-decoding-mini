@@ -413,6 +413,7 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
         proposal_cost_model_future_token_value_ms=10.0,
         proposal_cost_model_target_verify_ms_by_proposal_length=[0.0, 0.0],
         proposal_cost_model_acceptance_calibration_path="unused.json",
+        proposal_cost_model_target_only_step_ms=12.0,
     )
 
     examples = build_learned_round_controller_total_length_examples(
@@ -432,6 +433,16 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
     assert continue_example.candidate_realized_verify_runtime_ms == pytest.approx(20.0)
     assert continue_example.candidate_realized_runtime_aligned_gain_vs_stop_ms < 0.0
     assert stop_example.candidate_realized_runtime_aligned_gain_vs_stop_ms == pytest.approx(0.0)
+    assert continue_example.candidate_realized_target_only_baseline_ms == pytest.approx(36.0)
+    assert continue_example.candidate_realized_wall_clock_runtime_ms == pytest.approx(25.0)
+    assert continue_example.candidate_realized_wall_clock_gain_vs_target_only_ms == (
+        pytest.approx(11.0)
+    )
+    assert stop_example.candidate_realized_target_only_baseline_ms == pytest.approx(24.0)
+    assert stop_example.candidate_realized_wall_clock_runtime_ms == pytest.approx(0.0)
+    assert stop_example.candidate_realized_wall_clock_gain_vs_target_only_ms == (
+        pytest.approx(24.0)
+    )
 
     artifact = fit_learned_round_controller_total_length(
         examples=examples * 8,
@@ -450,6 +461,21 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
     loaded = LearnedRoundControllerArtifact.load(artifact_path)
     predicted_value = loaded.predict_candidate_utility_ms(stop_example.features)
     assert isinstance(predicted_value, float)
+
+    wall_clock_artifact = fit_learned_round_controller_total_length(
+        examples=examples * 8,
+        model_type="linear",
+        target_mode="wall_clock_aligned",
+        epochs=40,
+        learning_rate=0.1,
+        validation_fraction=0.0,
+    )
+
+    assert (
+        wall_clock_artifact.training_summary["objective_type"]
+        == "total_length_wall_clock_aligned"
+    )
+    assert wall_clock_artifact.training_summary["target_mode"] == "wall_clock_aligned"
 
 
 def test_fit_total_length_round_controller_action_selector_returns_selector_artifact(

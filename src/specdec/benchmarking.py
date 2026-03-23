@@ -29,8 +29,8 @@ from .config import DecodeConfig, HFModelConfig, TransformersRunConfig
 from .decoder import SpeculativeDecoder
 from .learned_controller import (
     LearnedRoundControllerModelType,
-    LearnedRoundControllerTotalLengthTrainingStyle,
     LearnedRoundControllerTotalLengthTargetMode,
+    LearnedRoundControllerTotalLengthTrainingStyle,
     build_learned_round_controller_dataset_payload,
     build_learned_round_controller_examples,
     build_learned_round_controller_total_length_dataset_payload,
@@ -2220,13 +2220,33 @@ def fit_transformers_learned_round_controller_config(
     )
     collect_controller_training_timings = (
         round_selection_mode == "learned_total_length"
-        and total_length_target_mode == "runtime_aligned"
+        and total_length_target_mode in {"runtime_aligned", "wall_clock_aligned"}
     )
 
     started = time.perf_counter()
     draft = HFModelAdapter.from_pretrained(config.draft_model)
     target = HFModelAdapter.from_pretrained(config.target_model)
     model_load_sec = time.perf_counter() - started
+    target_only_step_measurement: dict[str, object] | None = None
+    if (
+        round_selection_mode == "learned_total_length"
+        and total_length_target_mode == "wall_clock_aligned"
+    ):
+        measured_target_only_step_ms, target_only_step_measurement = (
+            _estimate_target_only_step_ms_from_prompt_set(
+                target=target,
+                prompt_texts=prompt_texts,
+                decode_config=collection_decode_config,
+                sampling_config=config.sampling,
+                seed=config.seed,
+                warmup_runs=warmup_runs,
+                repeat_runs=repeat_runs,
+            )
+        )
+        collection_decode_config = replace(
+            collection_decode_config,
+            proposal_cost_model_target_only_step_ms=measured_target_only_step_ms,
+        )
     decoder = SpeculativeDecoder(
         draft,
         target,
@@ -2390,6 +2410,7 @@ def fit_transformers_learned_round_controller_config(
                 seed=config.seed,
             )
         ),
+        "target_only_step_measurement": target_only_step_measurement,
         "model_load_sec": round(model_load_sec, 6),
         "prompt_count": len(prompt_texts),
         "prompt_runs": per_prompt_summary,
@@ -2397,6 +2418,19 @@ def fit_transformers_learned_round_controller_config(
             "generation_count": len(collected_results),
             "example_count": len(examples),
             "draft_layer_variant_label": draft_layer_variant_label,
+            "target_only_step_ms_for_fit": (
+                collection_decode_config.proposal_cost_model_target_only_step_ms
+            ),
+            "target_only_step_ms_source": (
+                "measured_prompt_set"
+                if target_only_step_measurement is not None
+                else (
+                    "configured"
+                    if collection_decode_config.proposal_cost_model_target_only_step_ms
+                    is not None
+                    else None
+                )
+            ),
             "acceptance_rate_mean": round(
                 _mean(result.metrics.acceptance_rate for result in collected_results),
                 6,
@@ -3097,6 +3131,90 @@ def _synchronize_cuda() -> None:
         return
     for device_index in range(torch.cuda.device_count()):
         torch.cuda.synchronize(device_index)
+
+
+def _estimate_target_only_step_ms_from_prompt_set(
+    *,
+    target: HFModelAdapter,
+    prompt_texts: Sequence[str],
+    decode_config: DecodeConfig,
+    sampling_config,
+    seed: int | None,
+    warmup_runs: int,
+    repeat_runs: int,
+) -> tuple[float, dict[str, object]]:
+    prompt_measurements: dict[str, dict[str, object]] = {}
+    aggregate_wall_time_ms = 0.0
+    aggregate_generated_tokens = 0
+
+    for prompt_index, prompt_text in enumerate(prompt_texts, start=1):
+        prompt_ids = target.encode(prompt_text)
+
+        def run_once(prompt_ids=prompt_ids) -> GenerationResult:
+            return generate_autoregressive_result(
+                target,
+                prompt_ids,
+                decode_config=decode_config,
+                sampling_config=sampling_config,
+                seed=seed,
+            )
+
+        for _ in range(warmup_runs):
+            _synchronize_cuda()
+            run_once()
+            _synchronize_cuda()
+
+        run_payloads: list[dict[str, float | int]] = []
+        prompt_wall_time_ms = 0.0
+        prompt_generated_tokens = 0
+        for _ in range(repeat_runs):
+            _synchronize_cuda()
+            started = time.perf_counter()
+            result = run_once()
+            _synchronize_cuda()
+            elapsed_sec = time.perf_counter() - started
+            generated_tokens = len(result.generated_token_ids)
+            elapsed_ms = elapsed_sec * 1000.0
+            step_ms = elapsed_ms / generated_tokens if generated_tokens > 0 else 0.0
+            run_payloads.append(
+                {
+                    "wall_time_sec": round(elapsed_sec, 6),
+                    "generated_tokens": generated_tokens,
+                    "target_only_step_ms": round(step_ms, 6),
+                }
+            )
+            prompt_wall_time_ms += elapsed_ms
+            prompt_generated_tokens += generated_tokens
+            aggregate_wall_time_ms += elapsed_ms
+            aggregate_generated_tokens += generated_tokens
+
+        prompt_measurements[f"prompt_{prompt_index}"] = {
+            "prompt_preview": prompt_text[:120],
+            "prompt_length_tokens": len(prompt_ids),
+            "run_count": repeat_runs,
+            "aggregate_wall_time_ms": round(prompt_wall_time_ms, 6),
+            "aggregate_generated_tokens": prompt_generated_tokens,
+            "aggregate_target_only_step_ms": (
+                round(prompt_wall_time_ms / prompt_generated_tokens, 6)
+                if prompt_generated_tokens > 0
+                else None
+            ),
+            "runs": run_payloads,
+        }
+
+    if aggregate_generated_tokens <= 0:
+        raise RuntimeError(
+            "Wall-clock aligned fitting requires target-only generations with at least "
+            "one emitted token."
+        )
+
+    estimated_target_only_step_ms = aggregate_wall_time_ms / aggregate_generated_tokens
+    return estimated_target_only_step_ms, {
+        "estimated_target_only_step_ms": round(estimated_target_only_step_ms, 6),
+        "aggregate_wall_time_ms": round(aggregate_wall_time_ms, 6),
+        "aggregate_generated_tokens": aggregate_generated_tokens,
+        "prompt_runs": prompt_measurements,
+    }
 
 
 def _reset_peak_memory_stats() -> None:

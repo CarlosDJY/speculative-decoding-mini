@@ -1790,3 +1790,52 @@
   held-out smoke compare.
 - But the central open problem remains unchanged:
   - even the improved selector is still clearly slower than `target_only`
+
+## 2026-03-23: wall-clock-aligned learned-controller objective
+
+### Actions taken
+
+- Added a new learned total-length target mode:
+  - `wall_clock_aligned`
+- Extended learned total-length examples to store:
+  - `candidate_realized_target_only_baseline_ms`
+  - `candidate_realized_wall_clock_runtime_ms`
+  - `candidate_realized_wall_clock_gain_vs_target_only_ms`
+- Updated total-length fitting so the new target mode is valid in both:
+  - regression
+  - action-selector
+  training paths
+- Updated dataset/objective reporting so this mode is explicit:
+  - `objective_type = total_length_wall_clock_aligned`
+- Updated the fit pipeline in `benchmarking.py` so that when
+  `total_length_target_mode = wall_clock_aligned`:
+  - target-only generations are measured on the same fit prompt set
+  - aggregate per-token target-only step cost is estimated
+  - that estimate is injected into the collection decode config as
+    `proposal_cost_model_target_only_step_ms`
+  - the measurement is written into the fit payload for later audit
+- Updated CLI help text for the new target mode.
+- Added focused regression coverage in:
+  - `tests/test_learned_controller.py`
+  - `tests/test_benchmarking.py`
+
+### Validation
+
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest tests/test_learned_controller.py tests/test_benchmarking.py -q`
+  - `36 passed`
+- `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+  - passed
+- `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+  - `175 passed`
+
+### Outcome
+
+- The learned-controller training objective can now be aligned to an actual
+  target-only wall-clock baseline rather than only a
+  `future_token_value_ms` proxy.
+- This does not yet prove a wall-clock win on real-model compare runs.
+- It does remove an important modeling gap before the next controller-training
+  iteration, which should now compare:
+  - `runtime_aligned`
+  - `wall_clock_aligned`
+  on the same prompt-set benchmark.

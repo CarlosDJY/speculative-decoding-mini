@@ -1248,7 +1248,7 @@ def fit_learned_round_controller_config(
         typer.Option(
             help=(
                 "Target mode used only for learned_total_length fitting: "
-                "utility_proxy, gain_vs_stop, or runtime_aligned."
+                "utility_proxy, gain_vs_stop, runtime_aligned, or wall_clock_aligned."
             )
         ),
     ] = "gain_vs_stop",

@@ -3662,3 +3662,47 @@
   - the decision-level action selector is a real controller improvement
   - but the repo's central bottleneck is still the maintained runtime path, not
     the absence of a better controller objective
+
+## 2026-03-23 Wall-Clock-Aligned Total-Length Target Mode
+
+- Added a new learned total-length target mode:
+  - `wall_clock_aligned`
+- This target is more direct than the existing `runtime_aligned` mode:
+  - `runtime_aligned` still scores candidates as
+    `emitted_tokens * future_token_value_ms - speculative_runtime_ms`
+  - `wall_clock_aligned` instead uses realized gain against a target-only
+    wall-clock baseline:
+    - `candidate_realized_wall_clock_gain_vs_target_only_ms`
+    - baseline:
+      - `realized_emitted_tokens * target_only_step_ms`
+    - speculative runtime:
+      - `realized_future_draft_runtime_ms + realized_verify_runtime_ms`
+- Important engineering choice:
+  - during
+    `fit_transformers_learned_round_controller_config(...)`
+  - when `total_length_target_mode = wall_clock_aligned`
+  - the fit pipeline now measures `target_only_step_ms` on the same prompt set
+    before building controller examples
+  - that measured value is injected into the collection decode config via
+    `proposal_cost_model_target_only_step_ms`
+- This closes an earlier gap in the supervision story:
+  - previously, the learned objective still depended on a controller-side proxy
+    (`future_token_value_ms`)
+  - now we can train against a value that is anchored to the actual target-only
+    wall-clock baseline used on the same prompt set
+- Dataset/reporting improvements landed together:
+  - learned total-length examples now record:
+    - `candidate_realized_target_only_baseline_ms`
+    - `candidate_realized_wall_clock_runtime_ms`
+    - `candidate_realized_wall_clock_gain_vs_target_only_ms`
+  - fit payloads now record:
+    - `target_only_step_measurement`
+    - `collection_summary.target_only_step_ms_for_fit`
+    - `collection_summary.target_only_step_ms_source`
+  - dataset payload objective naming now includes:
+    - `total_length_wall_clock_aligned`
+- Validation:
+  - `C:\Users\1\.conda\envs\specdec\python.exe -m pytest -q`
+    - `175 passed`
+  - `C:\Users\1\.conda\envs\specdec\python.exe -m ruff check src/specdec tests`
+    - passed

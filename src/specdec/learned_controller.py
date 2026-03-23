@@ -28,12 +28,14 @@ LearnedRoundControllerObjectiveType = Literal[
     "total_length_utility",
     "total_length_gain_vs_stop",
     "total_length_runtime_aligned",
+    "total_length_wall_clock_aligned",
     "total_length_action_selector",
 ]
 LearnedRoundControllerTotalLengthTargetMode = Literal[
     "utility_proxy",
     "gain_vs_stop",
     "runtime_aligned",
+    "wall_clock_aligned",
 ]
 LearnedRoundControllerTotalLengthTrainingStyle = Literal[
     "regression",
@@ -154,6 +156,9 @@ class LearnedRoundControllerTotalLengthExample:
     candidate_realized_verify_runtime_ms: float
     candidate_realized_runtime_aligned_ms: float
     candidate_realized_runtime_aligned_gain_vs_stop_ms: float
+    candidate_realized_target_only_baseline_ms: float
+    candidate_realized_wall_clock_runtime_ms: float
+    candidate_realized_wall_clock_gain_vs_target_only_ms: float
     candidate_baseline_score_ms: float
     candidate_baseline_gain_vs_stop_ms: float
     candidate_verify_cost_ms: float
@@ -841,6 +846,51 @@ def build_learned_round_controller_total_length_examples(
                             )
                             for info in candidate_infos
                         }
+                        candidate_realized_target_only_baselines_ms = {
+                            info.total_length: _realized_round_candidate_target_only_baseline_ms(
+                                candidate_total_length=info.total_length,
+                                accepted_count_full=accepted_count_full,
+                                remaining_generation_budget=remaining_generation_budget,
+                                decode_config=decode_config,
+                            )
+                            for info in candidate_infos
+                        }
+                        candidate_realized_wall_clock_runtimes_ms = {
+                            info.total_length: _realized_round_candidate_wall_clock_runtime_ms(
+                                realized_future_draft_runtime_ms=(
+                                    candidate_realized_future_draft_runtimes_ms[
+                                        info.total_length
+                                    ]
+                                ),
+                                realized_verify_runtime_ms=(
+                                    candidate_realized_verify_runtimes_ms[info.total_length]
+                                ),
+                            )
+                            for info in candidate_infos
+                        }
+                        candidate_realized_wall_clock_gains_vs_target_only_ms = {
+                            info.total_length: (
+                                _realized_round_candidate_wall_clock_gain_vs_target_only_ms(
+                                    candidate_total_length=info.total_length,
+                                    accepted_count_full=accepted_count_full,
+                                    remaining_generation_budget=(
+                                        remaining_generation_budget
+                                    ),
+                                    realized_future_draft_runtime_ms=(
+                                        candidate_realized_future_draft_runtimes_ms[
+                                            info.total_length
+                                        ]
+                                    ),
+                                    realized_verify_runtime_ms=(
+                                        candidate_realized_verify_runtimes_ms[
+                                            info.total_length
+                                        ]
+                                    ),
+                                    decode_config=decode_config,
+                                )
+                            )
+                            for info in candidate_infos
+                        }
                         best_total_length_label = max(
                             candidate_realized_utilities,
                             key=lambda total_length: (
@@ -916,6 +966,21 @@ def build_learned_round_controller_total_length_examples(
                                             candidate_total_length
                                         ]
                                         - stop_candidate_runtime_aligned_ms
+                                    ),
+                                    candidate_realized_target_only_baseline_ms=(
+                                        candidate_realized_target_only_baselines_ms[
+                                            candidate_total_length
+                                        ]
+                                    ),
+                                    candidate_realized_wall_clock_runtime_ms=(
+                                        candidate_realized_wall_clock_runtimes_ms[
+                                            candidate_total_length
+                                        ]
+                                    ),
+                                    candidate_realized_wall_clock_gain_vs_target_only_ms=(
+                                        candidate_realized_wall_clock_gains_vs_target_only_ms[
+                                            candidate_total_length
+                                        ]
                                     ),
                                     candidate_baseline_score_ms=(
                                         candidate_info.baseline_score_ms
@@ -1078,6 +1143,41 @@ def build_learned_round_controller_total_length_examples(
                     )
                     for info in candidate_infos
                 }
+                candidate_realized_target_only_baselines_ms = {
+                    info.total_length: _realized_round_candidate_target_only_baseline_ms(
+                        candidate_total_length=info.total_length,
+                        accepted_count_full=accepted_count_full,
+                        remaining_generation_budget=remaining_generation_budget,
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
+                candidate_realized_wall_clock_runtimes_ms = {
+                    info.total_length: _realized_round_candidate_wall_clock_runtime_ms(
+                        realized_future_draft_runtime_ms=(
+                            candidate_realized_future_draft_runtimes_ms[info.total_length]
+                        ),
+                        realized_verify_runtime_ms=(
+                            candidate_realized_verify_runtimes_ms[info.total_length]
+                        ),
+                    )
+                    for info in candidate_infos
+                }
+                candidate_realized_wall_clock_gains_vs_target_only_ms = {
+                    info.total_length: _realized_round_candidate_wall_clock_gain_vs_target_only_ms(
+                        candidate_total_length=info.total_length,
+                        accepted_count_full=accepted_count_full,
+                        remaining_generation_budget=remaining_generation_budget,
+                        realized_future_draft_runtime_ms=(
+                            candidate_realized_future_draft_runtimes_ms[info.total_length]
+                        ),
+                        realized_verify_runtime_ms=(
+                            candidate_realized_verify_runtimes_ms[info.total_length]
+                        ),
+                        decode_config=decode_config,
+                    )
+                    for info in candidate_infos
+                }
                 best_total_length_label = max(
                     candidate_realized_utilities,
                     key=lambda total_length: (
@@ -1162,6 +1262,21 @@ def build_learned_round_controller_total_length_examples(
                                     candidate_total_length
                                 ]
                                 - stop_candidate_runtime_aligned_ms
+                            ),
+                            candidate_realized_target_only_baseline_ms=(
+                                candidate_realized_target_only_baselines_ms[
+                                    candidate_total_length
+                                ]
+                            ),
+                            candidate_realized_wall_clock_runtime_ms=(
+                                candidate_realized_wall_clock_runtimes_ms[
+                                    candidate_total_length
+                                ]
+                            ),
+                            candidate_realized_wall_clock_gain_vs_target_only_ms=(
+                                candidate_realized_wall_clock_gains_vs_target_only_ms[
+                                    candidate_total_length
+                                ]
                             ),
                             candidate_baseline_score_ms=candidate_info.baseline_score_ms,
                             candidate_baseline_gain_vs_stop_ms=(
@@ -1534,7 +1649,12 @@ def fit_learned_round_controller_total_length(
         raise ValueError("learning_rate must be > 0")
     if not (0.0 <= validation_fraction < 1.0):
         raise ValueError("validation_fraction must lie in [0.0, 1.0).")
-    if target_mode not in {"utility_proxy", "gain_vs_stop", "runtime_aligned"}:
+    if target_mode not in {
+        "utility_proxy",
+        "gain_vs_stop",
+        "runtime_aligned",
+        "wall_clock_aligned",
+    }:
         raise ValueError(f"Unsupported total-length target mode: {target_mode}")
     if training_style not in {"regression", "action_selector"}:
         raise ValueError(
@@ -1725,7 +1845,11 @@ def fit_learned_round_controller_total_length(
                 else (
                     "total_length_gain_vs_stop"
                     if target_mode == "gain_vs_stop"
-                    else "total_length_runtime_aligned"
+                    else (
+                        "total_length_runtime_aligned"
+                        if target_mode == "runtime_aligned"
+                        else "total_length_wall_clock_aligned"
+                    )
                 )
             )
         ),
@@ -1875,6 +1999,13 @@ def build_learned_round_controller_total_length_dataset_payload(
     training_style: LearnedRoundControllerTotalLengthTrainingStyle = "regression",
 ) -> dict[str, Any]:
     grouped_examples = _group_total_length_examples_by_decision(examples)
+    oracle_total_length_by_decision = {
+        decision_id: _resolve_total_length_oracle_example(
+            group,
+            target_mode=target_mode,
+        ).candidate_total_length
+        for decision_id, group in grouped_examples.items()
+    }
     objective_type: LearnedRoundControllerObjectiveType
     if training_style == "action_selector":
         objective_type = "total_length_action_selector"
@@ -1882,6 +2013,8 @@ def build_learned_round_controller_total_length_dataset_payload(
         objective_type = "total_length_gain_vs_stop"
     elif target_mode == "runtime_aligned":
         objective_type = "total_length_runtime_aligned"
+    elif target_mode == "wall_clock_aligned":
+        objective_type = "total_length_wall_clock_aligned"
     else:
         objective_type = "total_length_utility"
     return {
@@ -1904,8 +2037,8 @@ def build_learned_round_controller_total_length_dataset_payload(
             "best_total_length_histogram": dict(
                 sorted(
                     Counter(
-                        next(iter(group)).best_total_length_label
-                        for group in grouped_examples.values()
+                        oracle_total_length_by_decision[decision_id]
+                        for decision_id in grouped_examples
                     ).items(),
                     key=lambda item: item[0],
                 )
@@ -1970,6 +2103,42 @@ def build_learned_round_controller_total_length_dataset_payload(
                 if examples
                 else None
             ),
+            "candidate_realized_target_only_baseline_ms_mean": (
+                round(
+                    sum(
+                        example.candidate_realized_target_only_baseline_ms
+                        for example in examples
+                    )
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_wall_clock_runtime_ms_mean": (
+                round(
+                    sum(
+                        example.candidate_realized_wall_clock_runtime_ms
+                        for example in examples
+                    )
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
+            "candidate_realized_wall_clock_gain_vs_target_only_ms_mean": (
+                round(
+                    sum(
+                        example.candidate_realized_wall_clock_gain_vs_target_only_ms
+                        for example in examples
+                    )
+                    / len(examples),
+                    6,
+                )
+                if examples
+                else None
+            ),
             "candidate_baseline_score_ms_mean": (
                 round(
                     sum(example.candidate_baseline_score_ms for example in examples)
@@ -2024,6 +2193,18 @@ def build_learned_round_controller_total_length_dataset_payload(
                     example.candidate_realized_runtime_aligned_gain_vs_stop_ms,
                     6,
                 ),
+                "candidate_realized_target_only_baseline_ms": round(
+                    example.candidate_realized_target_only_baseline_ms,
+                    6,
+                ),
+                "candidate_realized_wall_clock_runtime_ms": round(
+                    example.candidate_realized_wall_clock_runtime_ms,
+                    6,
+                ),
+                "candidate_realized_wall_clock_gain_vs_target_only_ms": round(
+                    example.candidate_realized_wall_clock_gain_vs_target_only_ms,
+                    6,
+                ),
                 "candidate_baseline_score_ms": round(
                     example.candidate_baseline_score_ms,
                     6,
@@ -2040,8 +2221,13 @@ def build_learned_round_controller_total_length_dataset_payload(
                     example.candidate_expected_emitted_tokens,
                     6,
                 ),
-                "best_total_length_label": example.best_total_length_label,
-                "candidate_is_best_label": example.candidate_is_best_label,
+                "best_total_length_label": oracle_total_length_by_decision[
+                    example.decision_id
+                ],
+                "candidate_is_best_label": (
+                    example.candidate_total_length
+                    == oracle_total_length_by_decision[example.decision_id]
+                ),
                 "accepted_count_full": example.accepted_count_full,
                 "proposed_count_full": example.proposed_count_full,
                 "features": {
@@ -2073,6 +2259,8 @@ def _resolve_total_length_target_value(
         return float(example.candidate_realized_gain_vs_stop_ms)
     if target_mode == "runtime_aligned":
         return float(example.candidate_realized_runtime_aligned_gain_vs_stop_ms)
+    if target_mode == "wall_clock_aligned":
+        return float(example.candidate_realized_wall_clock_gain_vs_target_only_ms)
     raise ValueError(f"Unsupported total-length target mode: {target_mode}")
 
 
@@ -2618,6 +2806,51 @@ def _realized_round_candidate_runtime_aligned_ms(
     )
     return (emitted_tokens * float(future_token_value_ms)) - (
         float(realized_future_draft_runtime_ms) + float(realized_verify_runtime_ms)
+    )
+
+
+def _realized_round_candidate_target_only_baseline_ms(
+    *,
+    candidate_total_length: int,
+    accepted_count_full: int,
+    remaining_generation_budget: int,
+    decode_config: DecodeConfig,
+) -> float:
+    emitted_tokens = _realized_emitted_tokens_for_candidate(
+        candidate_total_length=candidate_total_length,
+        accepted_count_full=accepted_count_full,
+        remaining_generation_budget=remaining_generation_budget,
+    )
+    return emitted_tokens * _resolve_target_only_step_ms_for_candidate(
+        decode_config=decode_config,
+    )
+
+
+def _realized_round_candidate_wall_clock_runtime_ms(
+    *,
+    realized_future_draft_runtime_ms: float,
+    realized_verify_runtime_ms: float,
+) -> float:
+    return float(realized_future_draft_runtime_ms) + float(realized_verify_runtime_ms)
+
+
+def _realized_round_candidate_wall_clock_gain_vs_target_only_ms(
+    *,
+    candidate_total_length: int,
+    accepted_count_full: int,
+    remaining_generation_budget: int,
+    realized_future_draft_runtime_ms: float,
+    realized_verify_runtime_ms: float,
+    decode_config: DecodeConfig,
+) -> float:
+    return _realized_round_candidate_target_only_baseline_ms(
+        candidate_total_length=candidate_total_length,
+        accepted_count_full=accepted_count_full,
+        remaining_generation_budget=remaining_generation_budget,
+        decode_config=decode_config,
+    ) - _realized_round_candidate_wall_clock_runtime_ms(
+        realized_future_draft_runtime_ms=realized_future_draft_runtime_ms,
+        realized_verify_runtime_ms=realized_verify_runtime_ms,
     )
 
 
