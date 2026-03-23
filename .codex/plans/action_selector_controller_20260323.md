@@ -142,3 +142,41 @@ with a true decision-level action selector over discrete round actions such as:
     action-selection on that target currently collapses toward a low-upside policy
   - the next controller step should be more cost-sensitive than a simple discrete
     cross-entropy fit
+
+## Cost-Sensitive Follow-up
+
+- Implemented:
+  - `training_style = action_selector_cost_sensitive`
+- Loss design:
+  - expected regret over the action probabilities inside each decision group
+- Real-model outcome:
+  - negative for both tested target modes
+
+### `wall_clock_aligned + action_selector_cost_sensitive`
+
+- fit summary:
+  - `validation_selection_accuracy = 0.996988`
+  - `validation_policy_gain_ms = 0.0`
+- compare summary:
+  - `3.719 s`
+  - `64` target calls
+  - `64` draft calls
+
+### `runtime_aligned + action_selector_cost_sensitive`
+
+- fit summary:
+  - `validation_selection_accuracy = 0.683735`
+  - `validation_policy_gain_ms = 0.0`
+- compare summary:
+  - `3.077 s`
+  - `57` target calls
+  - `53` draft calls
+
+### Interpretation
+
+- The cost-sensitive loss made the selector too conservative in both settings.
+- It amplified the tendency to avoid expensive mistakes by overusing low-upside
+  actions, especially near single-step behavior.
+- Next direction:
+  - hybrid objective
+  - not pure expected-regret by itself

@@ -406,9 +406,27 @@ def test_build_logit_gap_compare_variant_decode_configs_accepts_overrides() -> N
     assert variants["logit_gap_off"].proposal_logit_gap_start_step == 1
 
 
+@pytest.mark.parametrize(
+    ("training_style", "expected_objective_type", "expected_selector_loss_type"),
+    [
+        (
+            "action_selector",
+            "total_length_action_selector",
+            "cross_entropy",
+        ),
+        (
+            "action_selector_cost_sensitive",
+            "total_length_action_selector_cost_sensitive",
+            "expected_regret",
+        ),
+    ],
+)
 def test_fit_transformers_learned_round_controller_config_passes_total_length_training_style(
     monkeypatch,
     tmp_path,
+    training_style: str,
+    expected_objective_type: str,
+    expected_selector_loss_type: str,
 ) -> None:
     import specdec.benchmarking as benchmarking
 
@@ -530,8 +548,9 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
             target_mean=None,
             target_std=None,
             training_summary={
-                "objective_type": "total_length_action_selector",
-                "training_style": "action_selector",
+                "objective_type": expected_objective_type,
+                "training_style": training_style,
+                "selector_loss_type": expected_selector_loss_type,
             },
             weights={
                 "weight": [0.0 for _ in LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES],
@@ -557,13 +576,14 @@ def test_fit_transformers_learned_round_controller_config_passes_total_length_tr
         warmup_runs=0,
         repeat_runs=1,
         total_length_target_mode="runtime_aligned",
-        total_length_training_style="action_selector",
+        total_length_training_style=training_style,
         output_dir=tmp_path,
     )
 
-    assert captured["training_style"] == "action_selector"
-    assert payload["config"]["total_length_training_style"] == "action_selector"
-    assert payload["training_summary"]["objective_type"] == "total_length_action_selector"
+    assert captured["training_style"] == training_style
+    assert payload["config"]["total_length_training_style"] == training_style
+    assert payload["training_summary"]["objective_type"] == expected_objective_type
+    assert payload["training_summary"]["selector_loss_type"] == expected_selector_loss_type
     assert output_path == tmp_path / "learned_round_controller_fit.json"
     assert artifact_path == tmp_path / "learned_round_controller_artifact.json"
 

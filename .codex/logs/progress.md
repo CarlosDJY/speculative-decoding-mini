@@ -1891,3 +1891,48 @@
   - `runtime_aligned_action_selector` remains the stronger learned controller on
     the maintained prompt-set benchmark
   - both are still clearly slower than `target_only`
+
+## 2026-03-24: cost-sensitive action-selector follow-up
+
+### Actions taken
+
+- Added a new total-length training style:
+  - `action_selector_cost_sensitive`
+- Implemented a direct expected-regret decision loss while preserving:
+  - the same runtime artifact shape
+  - the same decoder/runtime integration
+- Added and validated test coverage for the new training style.
+- Trained and benchmarked two real-model variants:
+  - `wall_clock_aligned + action_selector_cost_sensitive`
+  - `runtime_aligned + action_selector_cost_sensitive`
+
+### Key artifacts
+
+- wall-clock cost-sensitive fit:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_cost_sensitive_20260323/learned_round_controller_fit_20260323_233132_983906.json`
+- wall-clock cost-sensitive compare:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_wall_clock_cost_sensitive_action_selector/benchmark_proposal_policy_prompt_set_compare_20260323_234757_499723.json`
+- runtime-aligned cost-sensitive fit:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_cost_sensitive_20260323/learned_round_controller_fit_20260323_235451_617007.json`
+- runtime-aligned cost-sensitive compare:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_runtime_aligned_cost_sensitive_action_selector/benchmark_proposal_policy_prompt_set_compare_20260324_000753_011667.json`
+
+### Outcome
+
+- Both cost-sensitive variants failed in the same broad way:
+  - they became too conservative
+  - they raised target verify frequency too much
+  - they lost clearly to the maintained baselines
+- Worst case:
+  - `wall_clock_aligned + action_selector_cost_sensitive`
+  - `64` target calls
+  - `64` draft calls
+  - `3.719 s`
+- `runtime_aligned + action_selector_cost_sensitive` also lost badly:
+  - `57` target calls
+  - `53` draft calls
+  - `3.077 s`
+- Stable lesson:
+  - pure expected-regret is not enough
+  - the next controller iteration should be hybrid rather than replacing grouped
+    cross-entropy outright

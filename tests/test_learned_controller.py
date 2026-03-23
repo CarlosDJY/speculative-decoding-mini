@@ -478,8 +478,26 @@ def test_build_total_length_examples_runtime_aligned_uses_measured_timings(
     assert wall_clock_artifact.training_summary["target_mode"] == "wall_clock_aligned"
 
 
+@pytest.mark.parametrize(
+    ("training_style", "expected_objective_type", "expected_selector_loss_type"),
+    [
+        (
+            "action_selector",
+            "total_length_action_selector",
+            "cross_entropy",
+        ),
+        (
+            "action_selector_cost_sensitive",
+            "total_length_action_selector_cost_sensitive",
+            "expected_regret",
+        ),
+    ],
+)
 def test_fit_total_length_round_controller_action_selector_returns_selector_artifact(
     tmp_path,
+    training_style: str,
+    expected_objective_type: str,
+    expected_selector_loss_type: str,
 ) -> None:
     builder = GapAcceptanceCalibrationBuilder(
         gap_bin_width=1.0,
@@ -568,7 +586,7 @@ def test_fit_total_length_round_controller_action_selector_returns_selector_arti
         examples=train_examples,
         model_type="linear",
         target_mode="gain_vs_stop",
-        training_style="action_selector",
+        training_style=training_style,
         epochs=40,
         learning_rate=0.1,
         validation_fraction=0.25,
@@ -578,11 +596,12 @@ def test_fit_total_length_round_controller_action_selector_returns_selector_arti
     assert artifact.feature_names == LEARNED_ROUND_CONTROLLER_TOTAL_LENGTH_FEATURE_NAMES
     assert artifact.prediction_mode == "candidate_action_logit"
     assert artifact.threshold is None
-    assert artifact.training_summary["objective_type"] == "total_length_action_selector"
+    assert artifact.training_summary["objective_type"] == expected_objective_type
     assert artifact.training_summary["target_mode"] == "gain_vs_stop"
-    assert artifact.training_summary["training_style"] == "action_selector"
+    assert artifact.training_summary["training_style"] == training_style
+    assert artifact.training_summary["selector_loss_type"] == expected_selector_loss_type
 
-    artifact_path = tmp_path / "action_selector_total_length_artifact.json"
+    artifact_path = tmp_path / f"{training_style}_total_length_artifact.json"
     artifact.save(artifact_path)
     loaded = LearnedRoundControllerArtifact.load(artifact_path)
     payload = json.loads(artifact_path.read_text(encoding="utf-8"))

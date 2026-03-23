@@ -3748,3 +3748,65 @@
   - it suppresses draft continuation, but gives back too much target verify work
   - on this maintained stack it is not better than the existing
     `runtime_aligned_action_selector`
+
+## 2026-03-24 Cost-Sensitive Action-Selector Follow-up
+
+- Added a new learned total-length training style:
+  - `action_selector_cost_sensitive`
+- This keeps the same runtime artifact shape:
+  - `prediction_mode = candidate_action_logit`
+- But replaces grouped cross-entropy with an expected-regret loss over the
+  decision's candidate actions.
+
+### `wall_clock_aligned + action_selector_cost_sensitive`
+
+- Fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_wall_clock_cost_sensitive_20260323/learned_round_controller_artifact_20260323_233132_983906.json`
+- Fit read-back:
+  - `validation_selection_accuracy = 0.996988`
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 0.012501`
+- Prompt-set compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_wall_clock_cost_sensitive_action_selector/benchmark_proposal_policy_prompt_set_compare_20260323_234757_499723.json`
+- Real-model result:
+  - aggregate wall time:
+    - `3.719 s`
+  - target calls:
+    - `64`
+  - draft calls:
+    - `64`
+  - acceptance:
+    - `75.00%`
+- Interpretation:
+  - this collapsed toward an almost single-step policy
+  - it paid draft cost while also giving back nearly all target-call savings
+
+### `runtime_aligned + action_selector_cost_sensitive`
+
+- Fit artifact:
+  - `outputs/analysis/learned_round_controller_action_selector_runtime_aligned_cost_sensitive_20260323/learned_round_controller_artifact_20260323_235451_617007.json`
+- Fit read-back:
+  - `validation_selection_accuracy = 0.683735`
+  - `validation_policy_gain_ms = 0.0`
+  - `validation_regret_ms = 3.069432`
+  - `validation_selected_target_ms = 0.0`
+- Prompt-set compare artifact:
+  - `outputs/analysis/proposal_policy_prompt_set_compare_20260323_runtime_aligned_cost_sensitive_action_selector/benchmark_proposal_policy_prompt_set_compare_20260324_000753_011667.json`
+- Real-model result:
+  - aggregate wall time:
+    - `3.077 s`
+  - target calls:
+    - `57`
+  - draft calls:
+    - `53`
+- Interpretation:
+  - this also became too conservative and clearly lost to the maintained
+    `runtime_aligned_action_selector`
+
+### Stable conclusion
+
+- Pure expected-regret training is not the right next controller objective on this
+  maintained stack.
+- The likely next move is a hybrid objective:
+  - keep grouped cross-entropy as an anchor
+  - add a smaller regret-aware regularizer

@@ -30,6 +30,7 @@ LearnedRoundControllerObjectiveType = Literal[
     "total_length_runtime_aligned",
     "total_length_wall_clock_aligned",
     "total_length_action_selector",
+    "total_length_action_selector_cost_sensitive",
 ]
 LearnedRoundControllerTotalLengthTargetMode = Literal[
     "utility_proxy",
@@ -40,6 +41,7 @@ LearnedRoundControllerTotalLengthTargetMode = Literal[
 LearnedRoundControllerTotalLengthTrainingStyle = Literal[
     "regression",
     "action_selector",
+    "action_selector_cost_sensitive",
 ]
 LEARNED_ROUND_CONTROLLER_MAX_ABS_GAP = 12.0
 
@@ -1656,7 +1658,11 @@ def fit_learned_round_controller_total_length(
         "wall_clock_aligned",
     }:
         raise ValueError(f"Unsupported total-length target mode: {target_mode}")
-    if training_style not in {"regression", "action_selector"}:
+    if training_style not in {
+        "regression",
+        "action_selector",
+        "action_selector_cost_sensitive",
+    }:
         raise ValueError(
             f"Unsupported total-length training style: {training_style}"
         )
@@ -1760,6 +1766,7 @@ def fit_learned_round_controller_total_length(
                     grouped_examples[decision_id] for decision_id in train_decision_ids
                 ],
                 target_mode=target_mode,
+                training_style=training_style,
             )
             train_loss.backward()
             optimizer.step()
@@ -1794,6 +1801,7 @@ def fit_learned_round_controller_total_length(
                         grouped_examples[decision_id] for decision_id in val_decision_ids
                     ],
                     target_mode=target_mode,
+                    training_style=training_style,
                 )
             validation_loss = float(validation_loss_tensor.item())
             final_validation_loss = validation_loss
@@ -1837,8 +1845,12 @@ def fit_learned_round_controller_total_length(
 
     training_summary = {
         "objective_type": (
-            "total_length_action_selector"
-            if training_style == "action_selector"
+            (
+                "total_length_action_selector"
+                if training_style == "action_selector"
+                else "total_length_action_selector_cost_sensitive"
+            )
+            if training_style in {"action_selector", "action_selector_cost_sensitive"}
             else (
                 "total_length_utility"
                 if target_mode == "utility_proxy"
@@ -1855,6 +1867,15 @@ def fit_learned_round_controller_total_length(
         ),
         "target_mode": target_mode,
         "training_style": training_style,
+        "selector_loss_type": (
+            None
+            if training_style == "regression"
+            else (
+                "cross_entropy"
+                if training_style == "action_selector"
+                else "expected_regret"
+            )
+        ),
         "example_count": len(examples),
         "decision_count": len(grouped_examples),
         "train_example_count": len(train_examples),
@@ -1922,7 +1943,7 @@ def fit_learned_round_controller_total_length(
         feature_stds=feature_stds,
         prediction_mode=(
             "candidate_action_logit"
-            if training_style == "action_selector"
+            if training_style in {"action_selector", "action_selector_cost_sensitive"}
             else "candidate_utility_ms"
         ),
         threshold=None,
@@ -2009,6 +2030,8 @@ def build_learned_round_controller_total_length_dataset_payload(
     objective_type: LearnedRoundControllerObjectiveType
     if training_style == "action_selector":
         objective_type = "total_length_action_selector"
+    elif training_style == "action_selector_cost_sensitive":
+        objective_type = "total_length_action_selector_cost_sensitive"
     elif target_mode == "gain_vs_stop":
         objective_type = "total_length_gain_vs_stop"
     elif target_mode == "runtime_aligned":
@@ -2028,6 +2051,15 @@ def build_learned_round_controller_total_length_dataset_payload(
             "decision_count": len(grouped_examples),
             "target_mode": target_mode,
             "training_style": training_style,
+            "selector_loss_type": (
+                None
+                if training_style == "regression"
+                else (
+                    "cross_entropy"
+                    if training_style == "action_selector"
+                    else "expected_regret"
+                )
+            ),
             "candidate_count_histogram": dict(
                 sorted(
                     Counter(len(group) for group in grouped_examples.values()).items(),
@@ -3132,6 +3164,7 @@ def _compute_action_selector_group_loss(
     feature_stds: Sequence[float],
     grouped_examples: Sequence[Sequence[LearnedRoundControllerTotalLengthExample]],
     target_mode: LearnedRoundControllerTotalLengthTargetMode,
+    training_style: LearnedRoundControllerTotalLengthTrainingStyle,
 ) -> torch.Tensor:
     losses: list[torch.Tensor] = []
     for examples in grouped_examples:
@@ -3148,16 +3181,40 @@ def _compute_action_selector_group_loss(
         logits = model(feature_tensor).squeeze(-1)
         if logits.ndim == 0:
             logits = logits.unsqueeze(0)
-        oracle_index = _resolve_total_length_oracle_index(
-            examples,
-            target_mode=target_mode,
-        )
-        target_tensor = torch.tensor([oracle_index], dtype=torch.long)
-        losses.append(
-            nn.functional.cross_entropy(
-                logits.unsqueeze(0),
-                target_tensor,
+        if training_style == "action_selector":
+            oracle_index = _resolve_total_length_oracle_index(
+                examples,
+                target_mode=target_mode,
             )
+            target_tensor = torch.tensor([oracle_index], dtype=torch.long)
+            losses.append(
+                nn.functional.cross_entropy(
+                    logits.unsqueeze(0),
+                    target_tensor,
+                )
+            )
+            continue
+        if training_style == "action_selector_cost_sensitive":
+            target_values = torch.tensor(
+                [
+                    _resolve_total_length_target_value(
+                        example,
+                        target_mode=target_mode,
+                    )
+                    for example in examples
+                ],
+                dtype=logits.dtype,
+                device=logits.device,
+            )
+            oracle_value = torch.max(target_values)
+            regrets = oracle_value - target_values
+            probabilities = torch.softmax(logits, dim=0)
+            losses.append(torch.sum(probabilities * regrets))
+            continue
+        raise ValueError(
+            "Action-selector group loss requires "
+            "training_style to be action_selector or "
+            "action_selector_cost_sensitive."
         )
     if not losses:
         raise ValueError("Expected at least one non-empty action-selector training group.")

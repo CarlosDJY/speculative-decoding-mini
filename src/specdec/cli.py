@@ -1257,7 +1257,7 @@ def fit_learned_round_controller_config(
         typer.Option(
             help=(
                 "Training style used only for learned_total_length fitting: "
-                "regression or action_selector."
+                "regression, action_selector, or action_selector_cost_sensitive."
             )
         ),
     ] = "action_selector",
