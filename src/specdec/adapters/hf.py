@@ -4,6 +4,7 @@ import copy
 import hashlib
 import inspect
 import json
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache, wraps
@@ -33,6 +34,236 @@ except ImportError:  # pragma: no cover - optional until env is installed
 
 
 _MODEFUL_TORCH_COMPILE_BACKENDS = frozenset({"inductor"})
+
+
+class _GraphKVState:
+    """KV contents owned by one session on the manual CUDA graph decode path.
+
+    A state is either resident in the runner's fixed-address workspace, or holds
+    its own `buffer` copy. `length` is the number of valid cache positions; slots
+    past it may hold stale data but are masked by the static-cache causal mask.
+    """
+
+    __slots__ = ("buffer", "length", "__weakref__")
+
+    def __init__(self, *, length: int, buffer: torch.Tensor | None = None) -> None:
+        self.buffer = buffer
+        self.length = length
+
+
+class _CudaGraphDecodeRunner:
+    """Decode-step runner that replays manually captured `torch.cuda.CUDAGraph`s.
+
+    All graphs are bound to one StaticCache whose layer tensors are views into a
+    single contiguous workspace `kv` tensor of shape
+    `[num_layers, 2, batch, kv_heads, max_cache_len, head_dim]`. Sessions swap their
+    KV prefix in and out of that workspace only when the active session changes,
+    so a replay never copies the cache.
+
+    Chunks longer than `max_graph_tokens` (e.g. prompt prefill) are right-padded to the
+    smallest fitting `prefill_buckets` size and replayed through that bucket's graph.
+    Padding is exact under causal attention: real tokens never attend to the pad
+    tokens, and the pad KV slots land past the session's valid `length`, where they
+    are masked and later overwritten.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        max_cache_len: int,
+        max_graph_tokens: int,
+        prefill_buckets: Sequence[int] = (16, 32, 64, 128, 256),
+    ) -> None:
+        if StaticCache is None:
+            raise ImportError("transformers StaticCache is unavailable in this environment.")
+        self.model = model
+        self.max_cache_len = int(max_cache_len)
+        self.max_graph_tokens = int(max_graph_tokens)
+        self.prefill_buckets = sorted(
+            {int(b) for b in prefill_buckets if self.max_graph_tokens < int(b) <= max_cache_len}
+        )
+        self.device = next(model.parameters()).device
+        if self.device.type != "cuda":
+            raise ValueError("cuda_graph_decode requires the model to live on a CUDA device.")
+        self._supports_logits_to_keep = _supports_logits_to_keep(type(model))
+        self._graphs: dict[int, SimpleNamespace] = {}
+        self._resident: weakref.ReferenceType[_GraphKVState] | None = None
+        with torch.inference_mode():
+            self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+            # StaticCache allocates its layer tensors lazily on first update.
+            self._forward_eager(
+                torch.zeros((1, 1), dtype=torch.long, device=self.device),
+                torch.zeros((1,), dtype=torch.long, device=self.device),
+                keep=1,
+            )
+            layers = getattr(self.cache, "layers", None)
+            if not layers:
+                raise ValueError("cuda_graph_decode needs a layered StaticCache (cache.layers).")
+            shape = tuple(layers[0].keys.shape)
+            for layer in layers:
+                if tuple(layer.keys.shape) != shape or tuple(layer.values.shape) != shape:
+                    raise ValueError(
+                        "cuda_graph_decode requires identical KV shapes across layers "
+                        "(sliding-window / hybrid caches are unsupported)."
+                    )
+                if layer.keys.device != self.device:
+                    raise ValueError("cuda_graph_decode requires all KV layers on one device.")
+            self.kv = torch.zeros(
+                (len(layers), 2, *shape), dtype=layers[0].keys.dtype, device=self.device
+            )
+            for index, layer in enumerate(layers):
+                layer.keys = self.kv[index, 0]
+                layer.values = self.kv[index, 1]
+
+    # ----- state management -------------------------------------------------
+
+    def _resident_state(self) -> _GraphKVState | None:
+        return None if self._resident is None else self._resident()
+
+    def _prefix(self, tensor: torch.Tensor, length: int) -> torch.Tensor:
+        return tensor[..., :length, :]
+
+    def _make_resident(self, state: _GraphKVState) -> None:
+        current = self._resident_state()
+        if current is state:
+            return
+        with profile_block("hf.cuda_graph_decode.swap"):
+            if current is not None:
+                if current.buffer is None:
+                    current.buffer = torch.empty_like(self.kv)
+                self._prefix(current.buffer, current.length).copy_(
+                    self._prefix(self.kv, current.length)
+                )
+            if state.length > 0:
+                if state.buffer is None:
+                    raise RuntimeError("Non-resident CUDA graph KV state has no buffer.")
+                self._prefix(self.kv, state.length).copy_(
+                    self._prefix(state.buffer, state.length)
+                )
+            self._resident = weakref.ref(state)
+
+    def fork_state(self, state: _GraphKVState) -> _GraphKVState:
+        with torch.inference_mode():
+            source = self.kv if self._resident_state() is state else state.buffer
+            if source is None:
+                raise RuntimeError("Cannot fork a CUDA graph KV state without contents.")
+            buffer = torch.empty_like(self.kv)
+            self._prefix(buffer, state.length).copy_(self._prefix(source, state.length))
+        return _GraphKVState(length=state.length, buffer=buffer)
+
+    # ----- forward ----------------------------------------------------------
+
+    def _forward_eager(
+        self, input_ids: torch.Tensor, cache_position: torch.Tensor, *, keep: int
+    ) -> torch.Tensor:
+        kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "past_key_values": self.cache,
+            "use_cache": True,
+            "cache_position": cache_position,
+        }
+        if self._supports_logits_to_keep:
+            kwargs["logits_to_keep"] = keep
+        return self.model(**kwargs).logits
+
+    def prefill(self, token_ids: Sequence[int]) -> tuple[_GraphKVState, torch.Tensor]:
+        state = _GraphKVState(length=0)
+        with torch.inference_mode():
+            self._make_resident(state)
+            logits = self.run(state, token_ids, start=0, keep=1)
+        return state, logits
+
+    def run(
+        self,
+        state: _GraphKVState,
+        token_ids: Sequence[int],
+        *,
+        start: int,
+        keep: int | None = None,
+    ) -> torch.Tensor:
+        """Append `token_ids` at `start`; return logits of shape [keep, vocab] (a copy)."""
+        token_count = len(token_ids)
+        keep = token_count if keep is None else keep
+        if start + token_count > self.max_cache_len:
+            raise ValueError(
+                "Static cache capacity exceeded. Increase `max_cache_len` or reduce "
+                "prompt/decode length."
+            )
+        if not 0 < keep <= token_count:
+            raise ValueError(f"keep must be in (0, {token_count}], got {keep}.")
+        graph_tokens = self._graph_token_count(token_count, start=start)
+        with torch.inference_mode():
+            self._make_resident(state)
+            if graph_tokens is None:
+                with profile_block("hf.cuda_graph_decode.eager", synchronize_cuda=True):
+                    logits = self._forward_eager(
+                        torch.tensor([list(token_ids)], dtype=torch.long, device=self.device),
+                        torch.arange(
+                            start, start + token_count, dtype=torch.long, device=self.device
+                        ),
+                        keep=keep,
+                    )[0, -keep:].clone()
+            else:
+                entry = self._graphs.get(graph_tokens)
+                if entry is None:
+                    with profile_block("hf.cuda_graph_decode.capture", synchronize_cuda=True):
+                        entry = self._capture(graph_tokens)
+                    self._graphs[graph_tokens] = entry
+                block = (
+                    "hf.cuda_graph_decode.replay"
+                    if graph_tokens == token_count
+                    else "hf.cuda_graph_decode.bucket_replay"
+                )
+                with profile_block(block, synchronize_cuda=True):
+                    padded = list(token_ids) + [0] * (graph_tokens - token_count)
+                    entry.input_ids.copy_(
+                        torch.tensor(padded, dtype=torch.long).view(1, graph_tokens)
+                    )
+                    torch.add(entry.offsets, start, out=entry.cache_position)
+                    entry.graph.replay()
+                    logits = entry.logits[0, token_count - keep : token_count].clone()
+        state.length = start + token_count
+        return logits
+
+    def _graph_token_count(self, token_count: int, *, start: int) -> int | None:
+        """Graph size to replay for a chunk, or None to run it eagerly."""
+        if token_count <= self.max_graph_tokens:
+            return token_count
+        for bucket in self.prefill_buckets:
+            if bucket >= token_count:
+                return bucket if start + bucket <= self.max_cache_len else None
+        return None
+
+    def _capture(self, token_count: int) -> SimpleNamespace:
+        input_ids = torch.zeros((1, token_count), dtype=torch.long, device=self.device)
+        offsets = torch.arange(token_count, dtype=torch.long, device=self.device)
+        # Warm-up / capture writes land in the cache tail; back up and restore so the
+        # resident session's KV is untouched.
+        cache_position = offsets + (self.max_cache_len - token_count)
+        backup = self.kv.clone()
+
+        def step() -> torch.Tensor:
+            return self._forward_eager(input_ids, cache_position, keep=token_count)
+
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                step()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            logits = step()
+        self.kv.copy_(backup)
+        del backup
+        return SimpleNamespace(
+            graph=graph,
+            input_ids=input_ids,
+            offsets=offsets,
+            cache_position=cache_position,
+            logits=logits,
+        )
 
 
 class _CudagraphsSingleTokenDecodeForward:
@@ -147,6 +378,8 @@ class HFModelSession(ModelSession):
     _max_cache_len: int | None
     _next_cache_position: int
     _compiled_forward: Any | None
+    # Set on the manual CUDA graph path; `_past_key_values` then holds a _GraphKVState.
+    _graph_runner: _CudaGraphDecodeRunner | None = None
 
     @property
     def prefix_token_ids(self) -> Sequence[int]:
@@ -158,26 +391,48 @@ class HFModelSession(ModelSession):
 
     @property
     def supports_rewind(self) -> bool:
+        if self._graph_runner is not None:
+            # Positions past `length` are masked by the static-cache causal mask, so
+            # rewinding only needs to move the write cursor back.
+            return True
         return hasattr(self._past_key_values, "crop") and not _is_static_cache(
             self._past_key_values
         )
 
     @profiled("hf.session.fork")
     def fork(self) -> HFModelSession:
+        past_key_values = (
+            self._graph_runner.fork_state(self._past_key_values)
+            if self._graph_runner is not None
+            else copy.deepcopy(self._past_key_values)
+        )
         return HFModelSession(
             model=self.model,
             _device=self._device,
             _prefix_token_ids=list(self._prefix_token_ids),
-            _past_key_values=copy.deepcopy(self._past_key_values),
+            _past_key_values=past_key_values,
             _current_logits=self._current_logits.clone(),
             _cache_implementation=self._cache_implementation,
             _max_cache_len=self._max_cache_len,
             _next_cache_position=self._next_cache_position,
             _compiled_forward=self._compiled_forward,
+            _graph_runner=self._graph_runner,
         )
+
+    def _graph_append(self, tokens: list[int]) -> torch.Tensor:
+        assert self._graph_runner is not None
+        logits = self._graph_runner.run(
+            self._past_key_values, tokens, start=self._next_cache_position
+        )
+        self._prefix_token_ids.extend(tokens)
+        self._next_cache_position += len(tokens)
+        self._current_logits = logits[-1]
+        return logits
 
     @profiled("hf.session.append_token")
     def append_token(self, token_id: int) -> torch.Tensor:
+        if self._graph_runner is not None:
+            return self._graph_append([int(token_id)])[-1]
         with profile_block("hf.session.append_token.prepare"):
             normalized_token_id = int(token_id)
             input_ids = prepare_input_ids(self._device, [normalized_token_id])
@@ -205,6 +460,8 @@ class HFModelSession(ModelSession):
             tokens = [int(token_id) for token_id in token_ids]
         if not tokens:
             return []
+        if self._graph_runner is not None:
+            return list(self._graph_append(tokens).unbind(0))
 
         with profile_block("hf.session.append_tokens.prepare"):
             input_ids = prepare_input_ids(self._device, tokens)
@@ -240,7 +497,15 @@ class HFModelSession(ModelSession):
             raise NotImplementedError(
                 f"{type(self).__name__} cannot rewind because its cache does not support crop()."
             )
-        self._past_key_values.crop(prefix_length)
+        if self._graph_runner is not None:
+            if not 0 < prefix_length <= self._next_cache_position:
+                raise ValueError(
+                    f"rewind prefix_length={prefix_length} outside "
+                    f"(0, {self._next_cache_position}]."
+                )
+            self._past_key_values.length = prefix_length
+        else:
+            self._past_key_values.crop(prefix_length)
         self._prefix_token_ids = self._prefix_token_ids[:prefix_length]
         self._next_cache_position = prefix_length
         self._current_logits = current_logits
@@ -276,6 +541,7 @@ class HFModelAdapter(ModelAdapter):
     max_cache_len: int | None
     compiled_forward: Any | None
     max_decoder_layers: int | None = None
+    graph_runner: _CudaGraphDecodeRunner | None = None
 
     @classmethod
     @profiled("hf.adapter.from_pretrained", synchronize_cuda=True)
@@ -317,6 +583,16 @@ class HFModelAdapter(ModelAdapter):
             max_cache_len=max_cache_len,
             compiled_forward=_build_compiled_forward(model=model, config=config),
             max_decoder_layers=config.max_decoder_layers,
+            graph_runner=(
+                _CudaGraphDecodeRunner(
+                    model=model,
+                    max_cache_len=max_cache_len,
+                    max_graph_tokens=config.cuda_graph_max_tokens,
+                    prefill_buckets=config.cuda_graph_prefill_buckets,
+                )
+                if config.cuda_graph_decode
+                else None
+            ),
         )
 
     @property
@@ -347,6 +623,22 @@ class HFModelAdapter(ModelAdapter):
                 raise ValueError(
                     "Static cache max_cache_len is smaller than the prefix length."
                 )
+        if self.graph_runner is not None:
+            if not prefix:
+                raise ValueError("HFModelAdapter requires at least one token in the prefix.")
+            state, logits = self.graph_runner.prefill(prefix)
+            return HFModelSession(
+                model=self.model,
+                _device=self.device,
+                _prefix_token_ids=prefix,
+                _past_key_values=state,
+                _current_logits=logits[-1],
+                _cache_implementation=self.cache_implementation,
+                _max_cache_len=self.max_cache_len,
+                _next_cache_position=len(prefix),
+                _compiled_forward=None,
+                _graph_runner=self.graph_runner,
+            )
         input_ids = prepare_input_ids(self.device, prefix)
         past_key_values = (
             _build_static_cache(self.model, max_cache_len=self.max_cache_len)

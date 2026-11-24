@@ -157,6 +157,10 @@ def _shared_generation_config_payload(config: TransformersRunConfig) -> dict[str
             config.decode.round_single_step_cooldown_rounds
         ),
         "target_verify_mode": config.decode.target_verify_mode,
+        "draft_cuda_graph_decode": config.draft_model.cuda_graph_decode,
+        "draft_max_cache_len": config.draft_model.max_cache_len,
+        "target_cuda_graph_decode": config.target_model.cuda_graph_decode,
+        "target_max_cache_len": config.target_model.max_cache_len,
         "sampling_strategy": config.sampling.strategy,
         "temperature": config.sampling.temperature,
         "seed": config.seed,

@@ -59,6 +59,9 @@ def generate_autoregressive_result(
 def resolve_target_only_reference_kernel(
     decode_config: DecodeConfig,
 ) -> TargetOnlyReferenceKernel:
+    explicit = getattr(decode_config, "target_only_reference_kernel", "auto")
+    if explicit != "auto":
+        return explicit
     if decode_config.target_verify_mode == "cached_batched":
         return "exact_full_forward"
     return "incremental_cached"

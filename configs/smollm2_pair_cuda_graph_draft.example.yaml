@@ -1,0 +1,50 @@
+runtime: transformers
+
+# Manual CUDA graph draft config:
+# - the draft decode step replays a captured torch.cuda.CUDAGraph (no torch.compile),
+#   which removes the per-layer CPU launch overhead that dominated eager decode
+# - static-cache sessions on this path also support rewind, so rejected proposals
+#   no longer need a draft replay
+# - keep max_cache_len tight: with the default (max_position_embeddings = 8192) every
+#   decode step attends over 8192 slots and the draft step goes from ~3.7 ms to ~21 ms
+#   (random-weight SmolLM2-135M shape, RTX 5070 Ti). It must cover
+#   prompt tokens + max_new_tokens + gamma + 1.
+
+draft_model:
+  model_name: HuggingFaceTB/SmolLM2-135M
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: static
+  max_cache_len: 512
+  compile_enabled: false
+  cuda_graph_decode: true
+  cuda_graph_max_tokens: 8
+
+target_model:
+  model_name: HuggingFaceTB/SmolLM2-1.7B
+  device_map: auto
+  torch_dtype: bfloat16
+  trust_remote_code: false
+  local_files_only: false
+  cache_implementation: dynamic
+  # The same path also works for the target verifier (supports rewind), roughly
+  # 20 ms -> 9.5 ms per verify call on the 1.7B shape. If you enable it, also give
+  # target-only the same runtime, or the speedup number compares unequal kernels:
+  # cache_implementation: static
+  # max_cache_len: 512
+  # cuda_graph_decode: true
+
+decode:
+  gamma: 2
+  max_new_tokens: 64
+  stop_on_eos: true
+  target_verify_mode: cached_batched
+
+sampling:
+  strategy: greedy
+  temperature: 1.0
+
+prompt: "Speculative decoding is"
+seed: 7

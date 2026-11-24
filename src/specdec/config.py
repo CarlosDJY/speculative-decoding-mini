@@ -66,6 +66,11 @@ class DecodeConfig:
     max_new_tokens: int = 32
     stop_on_eos: bool = True
     target_verify_mode: TargetVerifyMode = "incremental"
+    # Which target-only kernel is timed as the baseline. "auto" keeps the historical
+    # rule (exact_full_forward under cached_batched, else incremental_cached). Set
+    # incremental_cached to time target-only on the same session runtime (e.g. CUDA
+    # graphs) as the speculative verifier; correctness is still reported against both.
+    target_only_reference_kernel: str = "auto"
 
     def __post_init__(self) -> None:
         if self.gamma <= 0:
@@ -283,6 +288,15 @@ class DecodeConfig:
             raise ValueError(
                 "target_verify_mode must be one of: incremental, cached_batched"
             )
+        if self.target_only_reference_kernel not in {
+            "auto",
+            "exact_full_forward",
+            "incremental_cached",
+        }:
+            raise ValueError(
+                "target_only_reference_kernel must be one of: auto, exact_full_forward, "
+                "incremental_cached"
+            )
 
 
 @dataclass(frozen=True)
@@ -301,6 +315,13 @@ class HFModelConfig:
     compile_dynamic: bool | None = None
     compile_backend: str = "inductor"
     compile_mode: str | None = "reduce-overhead"
+    # Manual torch.cuda.CUDAGraph decode path (no torch.compile). Requires a static
+    # cache; graphs are captured lazily per token count up to cuda_graph_max_tokens.
+    cuda_graph_decode: bool = False
+    cuda_graph_max_tokens: int = 8
+    # Longer chunks (prefill) are right-padded to the smallest fitting bucket and
+    # replayed through that bucket's graph. Use an empty list to prefill eagerly.
+    cuda_graph_prefill_buckets: tuple[int, ...] = (16, 32, 64, 128, 256)
 
     def __post_init__(self) -> None:
         if self.quantization not in {None, "bitsandbytes_8bit", "bitsandbytes_4bit"}:
@@ -330,6 +351,20 @@ class HFModelConfig:
             raise ValueError("compile_mode must be a string or null.")
         if isinstance(self.compile_mode, str) and not self.compile_mode.strip():
             raise ValueError("compile_mode must not be empty when provided")
+        if self.cuda_graph_max_tokens <= 0:
+            raise ValueError("cuda_graph_max_tokens must be > 0")
+        if any(int(bucket) <= 0 for bucket in self.cuda_graph_prefill_buckets):
+            raise ValueError("cuda_graph_prefill_buckets must contain only positive sizes")
+        if self.cuda_graph_decode:
+            if self.cache_implementation != "static":
+                raise ValueError("cuda_graph_decode requires cache_implementation='static'.")
+            if self.compile_enabled:
+                raise ValueError(
+                    "cuda_graph_decode and compile_enabled are mutually exclusive. "
+                    "Disable compile_enabled when using the manual CUDA graph path."
+                )
+            if self.quantization is not None:
+                raise ValueError("cuda_graph_decode with quantization is unsupported.")
 
 
 @dataclass(frozen=True)
@@ -398,6 +433,16 @@ def _load_hf_model_config(data: dict, *, key: str) -> HFModelConfig:
             raw,
             key="compile_mode",
             default="reduce-overhead",
+        ),
+        cuda_graph_decode=bool(raw.get("cuda_graph_decode", False)),
+        cuda_graph_max_tokens=int(raw.get("cuda_graph_max_tokens", 8)),
+        cuda_graph_prefill_buckets=tuple(
+            int(bucket)
+            for bucket in (
+                raw.get("cuda_graph_prefill_buckets")
+                if raw.get("cuda_graph_prefill_buckets") is not None
+                else (16, 32, 64, 128, 256)
+            )
         ),
     )
 
@@ -493,6 +538,7 @@ def _load_decode_config(data: dict) -> DecodeConfig:
         max_new_tokens=int(raw.get("max_new_tokens", 32)),
         stop_on_eos=bool(raw.get("stop_on_eos", True)),
         target_verify_mode=str(raw.get("target_verify_mode", "incremental")),
+        target_only_reference_kernel=str(raw.get("target_only_reference_kernel", "auto")),
     )
 
 

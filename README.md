@@ -185,6 +185,49 @@ Current result on this machine:
   - the current platform has no matching official `triton` / `pytorch-triton` wheel
   - the official Triton support surface is Linux, not native Windows CUDA
 
+## Manual CUDA Graph Decode
+
+Per-step decode on this stack is CPU-launch-bound (~0.8–1.0 ms per decoder layer,
+independent of model width), so the 30-layer SmolLM2-135M draft step (~27–30 ms) was
+slower than the 24-layer 1.7B target step (~20 ms). Speculative decoding cannot win
+with a draft/target cost ratio above 1.
+
+The `torch.compile(backend="cudagraphs")` path above did not fix this: Dynamo treats
+the StaticCache tensors as non-static inputs (`cudagraph_recorded_non_static_inputs`),
+the `@profiled` wrapper adds a graph break, and the step stays at ~29 ms. Separately,
+leaving `max_cache_len` unset makes every step attend over all 8192 cache slots.
+
+`cuda_graph_decode: true` replaces that with manually captured `torch.cuda.CUDAGraph`s
+bound to a fixed-address KV workspace; sessions swap their valid KV prefix in/out only
+when the active session changes. Static sessions on this path also support `rewind`.
+
+```powershell
+python -m specdec.cli benchmark-config --config configs/smollm2_pair_cuda_graph_draft.example.yaml --warmup-runs 1 --repeat-runs 3
+```
+
+Random-weight SmolLM2-shape measurements (RTX 5070 Ti, `max_cache_len: 512`):
+
+| path | draft 1-token step | target 1-token step |
+|---|---|---|
+| eager static | 27.7 ms | 26.3 ms |
+| `torch.compile` cudagraphs | 11.2 ms (29.4 ms at 8192) | – |
+| manual CUDA graph | **3.7 ms** | **9.4 ms** |
+
+When the target also uses `cuda_graph_decode`, set
+`decode.target_only_reference_kernel: incremental_cached` so the target-only baseline
+is timed on the same graph session runtime. The default `auto` keeps timing the
+eager `exact_full_forward` baseline under `cached_batched`; correctness is always
+reported against both kernels in `correctness.by_reference_kernel`.
+
+Chunks longer than `cuda_graph_max_tokens` (prompt prefill, and the fresh prefills of
+the greedy live-extra-token drift repair) are right-padded into
+`cuda_graph_prefill_buckets` graphs (default 16/32/64/128/256; `[]` = eager).
+
+Real SmolLM2-135M → 1.7B, both models on `cuda_graph_decode`, target-only timed on the
+same graph runtime (`incremental_cached`), 64 new tokens, single prompt, transformers
+4.57: target-only 0.618 s; speculative γ=2 0.593 s (1.04×), γ=4 0.510 s (**1.21×**),
+γ=6 0.624 s (0.99×). Every γ matched `exact_full_forward` token-for-token.
+
 后续接入真实模型时，可以直接使用 CLI：
 
 ```powershell
