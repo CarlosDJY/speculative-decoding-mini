@@ -88,6 +88,8 @@ class _CudaGraphDecodeRunner:
             raise ValueError("cuda_graph_decode requires the model to live on a CUDA device.")
         self._supports_logits_to_keep = _supports_logits_to_keep(type(model))
         self._graphs: dict[int, SimpleNamespace] = {}
+        self._masked_graphs: dict[int, SimpleNamespace] = {}
+        self._chain_graphs: dict[tuple[int, int], SimpleNamespace] = {}
         self._resident: weakref.ReferenceType[_GraphKVState] | None = None
         with torch.inference_mode():
             self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
@@ -138,9 +140,7 @@ class _CudaGraphDecodeRunner:
             if state.length > 0:
                 if state.buffer is None:
                     raise RuntimeError("Non-resident CUDA graph KV state has no buffer.")
-                self._prefix(self.kv, state.length).copy_(
-                    self._prefix(state.buffer, state.length)
-                )
+                self._prefix(self.kv, state.length).copy_(self._prefix(state.buffer, state.length))
             self._resident = weakref.ref(state)
 
     def fork_state(self, state: _GraphKVState) -> _GraphKVState:
@@ -155,7 +155,13 @@ class _CudaGraphDecodeRunner:
     # ----- forward ----------------------------------------------------------
 
     def _forward_eager(
-        self, input_ids: torch.Tensor, cache_position: torch.Tensor, *, keep: int
+        self,
+        input_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        *,
+        keep: int,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         kwargs: dict[str, Any] = {
             "input_ids": input_ids,
@@ -163,9 +169,246 @@ class _CudaGraphDecodeRunner:
             "use_cache": True,
             "cache_position": cache_position,
         }
+        if attention_mask is not None:
+            kwargs["attention_mask"] = attention_mask
+        if position_ids is not None:
+            kwargs["position_ids"] = position_ids
         if self._supports_logits_to_keep:
             kwargs["logits_to_keep"] = keep
         return self.model(**kwargs).logits
+
+    # ----- tree / custom-mask forward ---------------------------------------
+
+    MASKED_GRAPH_SIZES = (1, 2, 4, 8, 16, 32, 64)
+
+    def empty_state(self) -> _GraphKVState:
+        return _GraphKVState(length=0)
+
+    def run_masked(
+        self,
+        state: _GraphKVState,
+        token_ids: Sequence[int],
+        position_ids: Sequence[int],
+        mask_rows: torch.Tensor,
+        *,
+        start: int,
+    ) -> torch.Tensor:
+        """Write `token_ids` into cache slots `start..start+T-1` with explicit RoPE
+        positions and a custom boolean attention mask.
+
+        `mask_rows` is a CPU bool tensor `[T, max_cache_len]` (True = may attend).
+        Returns logits `[T, vocab]` (a copy). Used for tree drafting/verification, where
+        a node's RoPE position is its depth rather than its cache slot.
+        """
+        token_count = len(token_ids)
+        if token_count == 0 or len(position_ids) != token_count:
+            raise ValueError("run_masked needs matching, non-empty token_ids/position_ids.")
+        if tuple(mask_rows.shape) != (token_count, self.max_cache_len):
+            raise ValueError(
+                f"mask_rows must be [{token_count}, {self.max_cache_len}], "
+                f"got {tuple(mask_rows.shape)}."
+            )
+        if start + token_count > self.max_cache_len:
+            raise ValueError(
+                "Static cache capacity exceeded. Increase `max_cache_len` or reduce "
+                "prompt/decode length."
+            )
+        graph_tokens = next(
+            (
+                size
+                for size in self.MASKED_GRAPH_SIZES
+                if size >= token_count and start + size <= self.max_cache_len
+            ),
+            None,
+        )
+        with torch.inference_mode():
+            self._make_resident(state)
+            if graph_tokens is None:
+                with profile_block("hf.cuda_graph_decode.masked_eager", synchronize_cuda=True):
+                    logits = self._forward_eager(
+                        torch.tensor([list(token_ids)], dtype=torch.long, device=self.device),
+                        torch.arange(
+                            start, start + token_count, dtype=torch.long, device=self.device
+                        ),
+                        keep=token_count,
+                        attention_mask=mask_rows.to(self.device).view(
+                            1, 1, token_count, self.max_cache_len
+                        ),
+                        position_ids=torch.tensor(
+                            [list(position_ids)], dtype=torch.long, device=self.device
+                        ),
+                    )[0].clone()
+            else:
+                entry = self._masked_graphs.get(graph_tokens)
+                if entry is None:
+                    with profile_block("hf.cuda_graph_decode.capture", synchronize_cuda=True):
+                        entry = self._capture_masked(graph_tokens)
+                    self._masked_graphs[graph_tokens] = entry
+                with profile_block("hf.cuda_graph_decode.masked_replay", synchronize_cuda=True):
+                    pad = graph_tokens - token_count
+                    host_ids = torch.zeros((1, graph_tokens), dtype=torch.long)
+                    host_ids[0, :token_count] = torch.tensor(list(token_ids), dtype=torch.long)
+                    host_pos = torch.zeros((1, graph_tokens), dtype=torch.long)
+                    host_pos[0, :token_count] = torch.tensor(list(position_ids), dtype=torch.long)
+                    host_mask = torch.zeros((graph_tokens, self.max_cache_len), dtype=torch.bool)
+                    host_mask[:token_count] = mask_rows
+                    if pad:
+                        # Pad rows attend only to their own slot: never fully masked
+                        # (which would produce NaN KV), and invisible to real rows.
+                        pad_rows = torch.arange(token_count, graph_tokens)
+                        host_mask[pad_rows, start + pad_rows] = True
+                    entry.input_ids.copy_(host_ids)
+                    entry.position_ids.copy_(host_pos)
+                    entry.mask.copy_(host_mask.view_as(entry.mask))
+                    torch.add(entry.offsets, start, out=entry.cache_position)
+                    entry.graph.replay()
+                    logits = entry.logits[0, :token_count].clone()
+        state.length = start + token_count
+        return logits
+
+    def draft_chain(
+        self,
+        state: _GraphKVState,
+        pending: Sequence[int],
+        *,
+        start: int,
+        depth: int,
+    ) -> list[int]:
+        """Greedy-draft `depth` tokens in ONE graph replay.
+
+        Feeds `pending` (1+ tokens, written at `start..`), then `depth - 1` more single-token
+        steps whose inputs are the previous step's argmax, computed on the GPU. Returns the
+        `depth` drafted tokens; the last one is not written to the cache. Removes the
+        per-step host round-trip (Python, input copies, argmax sync) of stepwise drafting.
+        """
+        pending_count = len(pending)
+        written = pending_count + depth - 1
+        if pending_count == 0 or depth <= 0:
+            raise ValueError("draft_chain needs pending tokens and depth > 0.")
+        if start + written > self.max_cache_len:
+            raise ValueError(
+                "Static cache capacity exceeded. Increase `max_cache_len` or reduce "
+                "prompt/decode length."
+            )
+        key = (pending_count, depth)
+        with torch.inference_mode():
+            self._make_resident(state)
+            entry = self._chain_graphs.get(key)
+            if entry is None:
+                with profile_block("hf.cuda_graph_decode.capture", synchronize_cuda=True):
+                    entry = self._capture_chain(pending_count, depth)
+                self._chain_graphs[key] = entry
+            with profile_block("hf.cuda_graph_decode.chain_replay", synchronize_cuda=True):
+                entry.pending.copy_(
+                    torch.tensor(list(pending), dtype=torch.long).view(1, pending_count)
+                )
+                entry.start.fill_(start)
+                entry.graph.replay()
+                tokens = entry.tokens.tolist()
+        state.length = start + written
+        return [int(token) for token in tokens]
+
+    def _capture_chain(self, pending_count: int, depth: int) -> SimpleNamespace:
+        pending = torch.zeros((1, pending_count), dtype=torch.long, device=self.device)
+        start = torch.full(
+            (1,), self.max_cache_len - pending_count - depth, dtype=torch.long, device=self.device
+        )
+        offsets = torch.arange(pending_count, dtype=torch.long, device=self.device)
+        step_inputs = [
+            torch.zeros((1, 1), dtype=torch.long, device=self.device) for _ in range(depth - 1)
+        ]
+        tokens = torch.zeros((depth,), dtype=torch.long, device=self.device)
+        backup = self.kv.clone()
+
+        def body() -> None:
+            logits = self._forward_eager(pending, offsets + start, keep=1)
+            token = logits[0, -1].argmax()
+            tokens[0:1].copy_(token.view(1))
+            for step in range(1, depth):
+                step_inputs[step - 1].copy_(token.view(1, 1))
+                logits = self._forward_eager(
+                    step_inputs[step - 1], start + (pending_count + step - 1), keep=1
+                )
+                token = logits[0, -1].argmax()
+                tokens[step : step + 1].copy_(token.view(1))
+
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                body()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        self.kv.copy_(backup)
+        del backup
+        # Every tensor the graph reads or writes outside its private pool must stay alive
+        # with the entry; a freed buffer gets reused and the replay silently reads garbage.
+        return SimpleNamespace(
+            graph=graph,
+            pending=pending,
+            start=start,
+            offsets=offsets,
+            step_inputs=step_inputs,
+            tokens=tokens,
+        )
+
+    def compact(self, state: _GraphKVState, src_slots: Sequence[int], *, dst_start: int) -> None:
+        """Move the KV of `src_slots` (ascending) to contiguous slots from `dst_start`, and
+        set the valid length to the end of that run. Used to keep only an accepted tree path."""
+        slots = [int(slot) for slot in src_slots]
+        with torch.inference_mode():
+            self._make_resident(state)
+            if slots and slots != list(range(dst_start, dst_start + len(slots))):
+                with profile_block("hf.cuda_graph_decode.compact"):
+                    index = torch.tensor(slots, dtype=torch.long, device=self.device)
+                    self.kv[..., dst_start : dst_start + len(slots), :] = self.kv.index_select(
+                        -2, index
+                    )
+        state.length = dst_start + len(slots)
+
+    def _capture_masked(self, token_count: int) -> SimpleNamespace:
+        input_ids = torch.zeros((1, token_count), dtype=torch.long, device=self.device)
+        offsets = torch.arange(token_count, dtype=torch.long, device=self.device)
+        cache_position = offsets + (self.max_cache_len - token_count)
+        position_ids = cache_position.view(1, token_count).clone()
+        mask = torch.zeros(
+            (1, 1, token_count, self.max_cache_len), dtype=torch.bool, device=self.device
+        )
+        mask[0, 0, :, : self.max_cache_len - token_count] = True
+        mask[0, 0, offsets, cache_position] = True
+        backup = self.kv.clone()
+
+        def step() -> torch.Tensor:
+            return self._forward_eager(
+                input_ids,
+                cache_position,
+                keep=token_count,
+                attention_mask=mask,
+                position_ids=position_ids,
+            )
+
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                step()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            logits = step()
+        self.kv.copy_(backup)
+        del backup
+        return SimpleNamespace(
+            graph=graph,
+            input_ids=input_ids,
+            offsets=offsets,
+            cache_position=cache_position,
+            position_ids=position_ids,
+            mask=mask,
+            logits=logits,
+        )
 
     def prefill(self, token_ids: Sequence[int]) -> tuple[_GraphKVState, torch.Tensor]:
         state = _GraphKVState(length=0)
@@ -278,8 +521,8 @@ class _CudagraphsSingleTokenDecodeForward:
 
     def __call__(self, **kwargs: Any) -> Any:
         with profile_block("hf.cudagraphs_decode.check_fast_path"):
-            can_use_thin_path = (
-                not self._thin_forward_failed and _can_use_thin_cudagraphs_kwargs(kwargs)
+            can_use_thin_path = not self._thin_forward_failed and _can_use_thin_cudagraphs_kwargs(
+                kwargs
             )
             multi_token_count = _resolve_static_cudagraphs_multi_token_count(kwargs)
         if not can_use_thin_path:
@@ -620,9 +863,7 @@ class HFModelAdapter(ModelAdapter):
         prefix = [int(token_id) for token_id in prefix_token_ids]
         if self.cache_implementation == "static" and self.max_cache_len is not None:
             if len(prefix) > self.max_cache_len:
-                raise ValueError(
-                    "Static cache max_cache_len is smaller than the prefix length."
-                )
+                raise ValueError("Static cache max_cache_len is smaller than the prefix length.")
         if self.graph_runner is not None:
             if not prefix:
                 raise ValueError("HFModelAdapter requires at least one token in the prefix.")
@@ -870,9 +1111,7 @@ def _resolve_max_cache_len(
 
 def _build_static_cache(model: Any, *, max_cache_len: int | None) -> Any:
     if StaticCache is None:
-        raise ImportError(
-            "transformers StaticCache is unavailable in this environment."
-        )
+        raise ImportError("transformers StaticCache is unavailable in this environment.")
     if max_cache_len is None:
         raise ValueError("Static cache requires a resolved max_cache_len.")
     return StaticCache(config=model.config, max_cache_len=max_cache_len)
@@ -882,13 +1121,9 @@ def _build_compiled_forward(*, model: Any, config: HFModelConfig) -> Any | None:
     if not config.compile_enabled:
         return None
     if CompileConfig is None:
-        raise ImportError(
-            "transformers CompileConfig is unavailable in this environment."
-        )
+        raise ImportError("transformers CompileConfig is unavailable in this environment.")
     if not hasattr(model, "get_compiled_call"):
-        raise ValueError(
-            f"Model {type(model).__name__} does not expose get_compiled_call()."
-        )
+        raise ValueError(f"Model {type(model).__name__} does not expose get_compiled_call().")
     compile_config = CompileConfig(
         fullgraph=config.compile_fullgraph,
         dynamic=config.compile_dynamic,
@@ -986,9 +1221,7 @@ def _build_multi_token_cudagraphs_decode_forward(model: Any, *, token_count: int
                 f"Expected input_ids sequence length {token_count}, got {input_ids.shape[1]}."
             )
         if logits_to_keep is not None and int(logits_to_keep) != token_count:
-            raise ValueError(
-                f"Expected logits_to_keep {token_count}, got {logits_to_keep}."
-            )
+            raise ValueError(f"Expected logits_to_keep {token_count}, got {logits_to_keep}.")
         forward_kwargs: dict[str, Any] = {
             "input_ids": input_ids,
             "use_cache": True,
@@ -1022,9 +1255,7 @@ def _can_use_thin_cudagraphs_kwargs(kwargs: dict[str, Any]) -> bool:
     input_ids = kwargs.get("input_ids")
     cache_position = kwargs.get("cache_position")
     past_key_values = kwargs.get("past_key_values")
-    if not isinstance(input_ids, torch.Tensor) or not isinstance(
-        cache_position, torch.Tensor
-    ):
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(cache_position, torch.Tensor):
         return False
     if kwargs.get("use_cache") is not True:
         return False
@@ -1052,9 +1283,7 @@ def _resolve_static_cudagraphs_multi_token_count(kwargs: dict[str, Any]) -> int 
     input_ids = kwargs.get("input_ids")
     cache_position = kwargs.get("cache_position")
     past_key_values = kwargs.get("past_key_values")
-    if not isinstance(input_ids, torch.Tensor) or not isinstance(
-        cache_position, torch.Tensor
-    ):
+    if not isinstance(input_ids, torch.Tensor) or not isinstance(cache_position, torch.Tensor):
         return None
     if kwargs.get("use_cache") is not True:
         return None

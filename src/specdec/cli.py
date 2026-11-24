@@ -423,6 +423,64 @@ def benchmark_config(
     _print_json_payload(payload)
 
 
+@app.command("benchmark-tree-config")
+def benchmark_tree_config(
+    config: Annotated[Path, typer.Option(help="YAML config (both models need cuda_graph_decode).")],
+    variant: Annotated[
+        list[str],
+        typer.Option(help="Repeatable: name=chain:G or name=tree:dDEPTHwWIDTHbBRANCHnNODES."),
+    ],
+    prompt_file: Annotated[
+        Path | None, typer.Option(help="One prompt per line; defaults to the config prompt.")
+    ] = None,
+    include_maintained: Annotated[
+        bool, typer.Option(help="Also time the maintained SpeculativeDecoder.")
+    ] = False,
+    warmup_runs: Annotated[int, typer.Option(help="Warmup runs per prompt.")] = 1,
+    repeat_runs: Annotated[int, typer.Option(help="Measured runs per prompt.")] = 3,
+    output_dir: Annotated[Path, typer.Option(help="Directory for JSON output.")] = Path(
+        "outputs/benchmarks"
+    ),
+) -> None:
+    from .tree_benchmark import benchmark_tree_variants, parse_tree_variant
+
+    parsed = load_transformers_run_config(config)
+    prompts = (
+        [line.strip() for line in prompt_file.read_text(encoding="utf-8").splitlines()
+         if line.strip()]
+        if prompt_file is not None
+        else [parsed.prompt]
+    )
+    variants = dict(parse_tree_variant(spec) for spec in variant)
+    payload, output_path = benchmark_tree_variants(
+        parsed,
+        variants=variants,
+        prompts=prompts,
+        include_maintained=include_maintained,
+        warmup_runs=warmup_runs,
+        repeat_runs=repeat_runs,
+        output_dir=output_dir,
+    )
+    table = Table(title=f"Tree Benchmark ({len(prompts)} prompts)")
+    for column in ("Scenario", "Wall (s)", "Speedup", "Target", "Draft", "Acc/round",
+                   "Nodes/round", "=exact", "=incr"):
+        table.add_column(column)
+    for name, row in payload["summary"].items():
+        table.add_row(
+            name,
+            f"{row['wall_time_sec']:.3f}",
+            f"{row['speedup_vs_target_only']:.3f}",
+            str(row["target_calls"]),
+            str(row["draft_calls"]),
+            f"{row.get('mean_accepted_per_round', float('nan')):.2f}",
+            f"{row.get('mean_verified_nodes_per_round', float('nan')):.1f}",
+            f"{row['matches']['exact_full_forward']}/{len(prompts)}",
+            f"{row['matches']['incremental_cached']}/{len(prompts)}",
+        )
+    console.print(table)
+    console.print(f"Saved: {output_path}")
+
+
 @app.command("benchmark-gamma-sweep-config")
 def benchmark_gamma_sweep_config(
     config: Annotated[Path, typer.Option(help="YAML config file to benchmark.")],

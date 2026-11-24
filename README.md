@@ -228,6 +228,38 @@ same graph runtime (`incremental_cached`), 64 new tokens, single prompt, transfo
 4.57: target-only 0.618 s; speculative γ=2 0.593 s (1.04×), γ=4 0.510 s (**1.21×**),
 γ=6 0.624 s (0.99×). Every γ matched `exact_full_forward` token-for-token.
 
+## Tree Speculative Decoding And Fused Chain Drafting
+
+On the CUDA graph runtime a forward costs almost the same for 1 or 32 tokens
+(SmolLM2-1.7B: 8.8 ms → 10.2 ms; 135M: 3.6 ms → 5.0 ms), so verification width is
+nearly free. `src/specdec/tree.py` (`TreeSpeculativeDecoder`, greedy only, both models on
+`cuda_graph_decode`) uses that:
+
+- the draft expands a token tree level by level, one forward per level whatever its
+  width (`level_width` best nodes by cumulative log-prob, `branch` children each);
+- the draft's own greedy chain is always kept, so a tree never verifies less than the
+  same-depth chain;
+- the target verifies root + up to `max_nodes` nodes in one forward with a tree
+  attention mask and RoPE position = depth (`run_masked`), and the accepted path's KV is
+  compacted to contiguous slots (`compact`);
+- a width-1 tree is a chain and takes a fused path: `draft_chain` replays all draft
+  steps (argmax fed back on the GPU) in one CUDA graph, verified by the plain causal path.
+
+```powershell
+python -m specdec.cli benchmark-tree-config --config <both-models-cuda-graph.yaml> --prompt-file .codex/prompts/compiled_static_eval_prompts_20260323_large.txt --variant chain3=chain:3 --variant t4w4b4=tree:d4w4b4n24 --include-maintained
+```
+
+24-prompt eval set, 64 new tokens, both models and target-only on CUDA graphs
+(transformers 4.57): target-only 14.89 s; fused chain γ=3 13.19 s (1.13×); tree
+depth 4 / width 4 / branch 4 / 24 nodes 13.09 s (1.14×, 3.02 accepted per round vs
+2.02 for the depth-4 chain); maintained `SpeculativeDecoder` 15.25 s (0.98×). Fusing the
+chain draft alone saves 8–11% versus stepwise drafting.
+
+Token-exact agreement with `exact_full_forward` varies by kernel (chains 19/24, trees
+12–14/24, incremental target-only itself 12/24). Every first divergence checked was at a
+bf16 top1/top2 logit gap of 0.0 or 0.125 (an exact tie or one ulp), i.e. tie-breaking,
+not a logic error; the fp32 tests require exact greedy agreement.
+
 后续接入真实模型时，可以直接使用 CLI：
 
 ```powershell
